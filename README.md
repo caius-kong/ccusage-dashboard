@@ -9,13 +9,14 @@
 > the dashboard is a thin view over ccusage's own accurate cost engine. If `ccusage`
 > says it, this dashboard shows it.
 >
-> The only exception is the **row labels** in the Sessions tab. ccusage's session
-> report carries no workdir, branch or title — its whole payload is
-> `period / agent / tokens / cost / modelsUsed / modelBreakdowns / metadata` — so the
-> dashboard reads each agent's own local session file (pi, claude, codex) to label a
-> row: its workdir, its checked-out branch, and a one-line preview of its first
-> prompt. This is purely display — every cost/token number still comes 100% from
-> ccusage.
+> The only exception is **local session-file reads for display labels and skill
+> counts**: ccusage's session report carries no workdir, branch or title — its whole
+> payload is `period / agent / tokens / cost / modelsUsed / modelBreakdowns /
+> metadata` — so the dashboard reads each agent's own local session file (pi, claude,
+> codex) to label a row: its workdir, its checked-out branch, and a one-line preview
+> of its first prompt. The same stores are read for the **Skills** panel, because
+> ccusage reports no skill data at all. Both are purely display — every cost/token
+> number still comes 100% from ccusage.
 
 </div>
 
@@ -79,6 +80,7 @@ launcher exits and the server keeps running, so you can close the terminal. Use
 | **30-day trend** | daily cost bar chart (hover for values, weekends marked) |
 | **Sessions** | per-session rows sorted by cost, in three lines: **the label** (`git branch ?? workdir name ?? time`), the fixed fields (local time, session id, agent, driving model, tokens/cache), and — when the session file has one — a grey one-line preview of its first prompt. Shares the top time-filter tabs (today/week/month/custom) |
 | **Budget alert** | monthly cap (default $300) — green <80%, yellow <100%, red ≥100%. Double-click the pill (or the cap in the bar) to edit it; set 0 to turn the alert off |
+| **Skills** | skill load frequency over the last 30 days: sessions per skill (bar), plus how many harness-injected loads, `SKILL.md` reads and typed `/skill:` commands each one had, and when it was last used. Read from the agents' local session files (pi, claude, codex) — ccusage reports no skill data. Follows the slow (10 min) cadence |
 
 A cap edited in the page is saved to `$XDG_CONFIG_HOME/ccusage-dashboard/config.json`
 (or `~/.config/ccusage-dashboard/config.json`) and restored on the next launch.
@@ -86,7 +88,7 @@ A cap edited in the page is saved to `$XDG_CONFIG_HOME/ccusage-dashboard/config.
 
 All costs in USD. **Cache hit rate** is the standard input-side metric:
 `cacheReadTokens / (cacheReadTokens + non-cached inputTokens)`. Auto-refresh every 60s on the
-default Today view (10 min for the other views; budget + trend 10 min).
+default Today view (10 min for the other views; budget + trend + skills 10 min).
 
 ## Update check (opt-out, purely manual)
 

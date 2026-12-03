@@ -154,6 +154,13 @@
   <div id="sessionsList"><div class="empty">loading…</div></div>
 </div>
 
+<div class="panel" id="skillsPanel">
+  <h2>Skills <span class="pill" id="skillsRange">30 days</span>
+    <span class="tot" id="skillsSum" style="margin-left:8px"></span>
+  </h2>
+  <div id="skillsList"><div class="empty">loading…</div></div>
+</div>
+
 <div class="hint">auto-refresh 60s · costs in USD · <span id="lastUpd"></span></div>
 
 <div class="modal-mask" id="budgetModal" style="display:none">
@@ -408,7 +415,36 @@ function renderSessions(data){
   }).join("");
 }
 
-function applyCards(data){
+// Skill frequency over the last 30 days. The server reads the agents' own
+// session stores for this (ccusage reports no skill data); every number here is
+// a session or call count, never a cost.
+async function fetchSkills(){
+  const d=await(await fetch("/api/skills?days=30")).json();
+  if(d.error)throw new Error(d.error);
+  return d;
+}
+
+function renderSkills(d){
+  const list=d.skills||[];
+  $("skillsSum").textContent=`${d.total||0} skills`;
+  $("skillsRange").textContent=`${d.sessionsScanned||0} sessions scanned`;
+  if(!list.length){$("skillsList").innerHTML='<div class="empty">no skill loaded in the last 30 days</div>';return;}
+  const max=Math.max(...list.map(s=>s.sessions||0),1);
+  $("skillsList").innerHTML=list.map(s=>{
+    const pct=((s.sessions||0)/max)*100;
+    const aux=[
+      `<span title="harness-injected skill blocks">${s.loads} loads</span>`,
+      `<span title="SKILL.md opened by the model">${s.reads} reads</span>`,
+      `<span title="/skill:Name typed by you">${s.commands} /skill:</span>`,
+      s.lastUsed?`<span title="last used ${escAttr(s.lastUsed)}">last ${esc(fmtWhen(s.lastUsed))}</span>`:"",
+    ].filter(Boolean).join('<span class="sep">·</span>');
+    return `<div class="row"><div class="row-top"><span class="name">${esc(s.name)}</span><span class="cost">${s.sessions} session${s.sessions===1?"":"s"}</span></div>
+      <div class="toks">${aux}</div>
+      <div class="bar"><div style="width:${Math.max(pct,1.2)}%"></div></div></div>`;
+  }).join("");
+}
+
+async function applyCards(data){
   const total=data.totalCost||0;
   $("c1").innerHTML=fmtUsd(total)+(total?"<small> USD</small>":"");
   $("c1p").textContent=data.period||"";
@@ -550,12 +586,14 @@ async function tick(){                 // the active view + the sessions panel
   }catch(e){dot.className="dot err";st.textContent="error: "+e.message;}
 }
 
-async function auxTick(){              // always-visible panels: budget + 30d trend
+async function auxTick(){              // always-visible panels: budget + 30d trend + skills
   try{
-    // Independent endpoints again: fetch both, then render.
-    const [month,trend]=await Promise.all([fetchMonth(), fetchTrend()]);
+    // Independent endpoints again: fetch all, then render. A failing skills scan
+    // must not blank the budget pill and trend, which are fetched from ccusage.
+    const [month,trend,skl]=await Promise.all([fetchMonth(), fetchTrend(), fetchSkills().catch(()=>null)]);
     applyBudget(month);
     renderTrend(trend);
+    if(skl)renderSkills(skl);
   }catch(e){/* status is reported by tick() */}
 }
 
@@ -603,7 +641,7 @@ $("updOk").addEventListener("click",hideUpdModal);
 $("updModal").addEventListener("click",(e)=>{if(e.target.id==="updModal")hideUpdModal();});
 
 refreshView();            // active view (own cadence) + sessions; re-arms per view
-auxTick();                // budget pill + 30-day trend (slow cadence)
+auxTick();                // budget pill + 30-day trend + skills (slow cadence)
 setInterval(auxTick, AUX_MS);
 window.addEventListener("resize",()=>{if($("trendChart").width)loadTrend();});
 </script>

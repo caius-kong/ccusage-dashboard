@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 import urllib.request
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -151,6 +151,7 @@ TTL = {
     "/api/range": _SLOW_INTERVAL,
     "/api/trend": _SLOW_INTERVAL,
     "/api/sessions": _SLOW_INTERVAL,   # the today view overrides this (see sessions())
+    "/api/skills": _SLOW_INTERVAL,     # local session-store scan, not a ccusage run
 }
 
 # A transient failure is remembered only briefly: long enough that concurrent
@@ -768,6 +769,199 @@ def _basename(raw: str) -> str:
     return last or cleaned
 
 
+# --- Skill usage: the 30-day frequency panel ---
+#
+# ccusage reports tokens and cost, never which skills an agent loaded, so this
+# panel is a DISPLAY-ONLY read of the agents' own session stores (the same
+# exception the Sessions row labels already make). Three signals, each a real
+# load:
+#   load     : the harness injection block `<skill name="X" location="...">` in a
+#              user message — covers `/skill:X` and the model invoking the Skill
+#              tool itself, which is why it is the primary count
+#   command  : `/skill:X` typed in a user message
+#   read     : a read/Read (or Skill) tool call whose target is `<name>/SKILL.md`
+# Only user text and tool-call arguments are searched. Assistant prose and file
+# contents mention SKILL.md constantly (this repo's own code defines the
+# injection block), and counting those yields numbers in the thousands.
+_SKILL_SOURCES = [
+    ("pi", ".pi/agent/sessions"),
+    ("claude", ".claude/projects"),
+    ("codex", ".codex/sessions"),
+]
+_RE_SKILL_CMD = re.compile(r"/skill:([A-Za-z0-9][A-Za-z0-9_.-]*)")
+_RE_SKILL_LOAD = re.compile(r'<skill name="([^"\\]+)"')
+_RE_SKILL_FILE = re.compile(r"([A-Za-z0-9._-]+)/SKILL\.md$")
+
+# Cached by window: the scan reads every session file in the window (hundreds of
+# MB here), so it follows the slow cadence and is serialised — a second caller
+# waits for the first scan and then hits the cache instead of rescanning.
+_SKILLS_CACHE = {}  # days -> (expires_at, payload)
+_skills_lock = threading.Lock()
+
+
+def _entry_ts(value):
+    """Epoch seconds for a session record's timestamp, or None when unreadable."""
+    if isinstance(value, (int, float)) and value > 0:
+        return value / 1000.0 if value > 1e11 else float(value)
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _iso(ts) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)) if ts else ""
+
+
+def _skill_tool_names(blocks) -> list[str]:
+    """Skills touched by the tool calls in one assistant message."""
+    out = []
+    if not isinstance(blocks, list):
+        return out
+    for b in blocks:
+        if not isinstance(b, dict) or b.get("type") not in ("toolCall", "tool_use"):
+            continue
+        tool = str(b.get("name") or "").lower()
+        args = b.get("arguments") or b.get("input") or {}
+        if not isinstance(args, dict):
+            continue
+        if tool == "skill":  # claude's Skill tool names the skill directly
+            name = str(args.get("skill") or args.get("command") or "").strip(" /")
+            if name and "/" not in name:
+                out.append(name)
+            continue
+        if tool != "read":
+            continue
+        target = args.get("path") or args.get("file_path") or ""
+        if not isinstance(target, str) or not target.endswith("SKILL.md"):
+            continue
+        m = _RE_SKILL_FILE.search(target.rstrip())
+        if m and m.group(1) not in (".", ".."):
+            out.append(m.group(1))
+    return out
+
+
+def _skill_record(agent, rec):
+    """(role, text, skills_touched) for one session record, or None.
+
+    Each harness nests the same fields differently: pi wraps every record in
+    {"type": "message", "message": {...}}, claude writes {"type": "user"|
+    "assistant", "message": {...}}, codex writes {"type": "response_item",
+    "payload": {...}} and reads files through the shell (no read tool call), so
+    codex contributes loads and commands only.
+    """
+    if agent == "codex":
+        if rec.get("type") != "response_item":
+            return None
+        pl = rec.get("payload")
+        if not isinstance(pl, dict) or pl.get("type") != "message":
+            return None
+        role = pl.get("role") or ""
+        return role, _block_text(pl.get("content")) if role == "user" else "", []
+    msg = rec.get("message")
+    if not isinstance(msg, dict):
+        return None
+    if rec.get("type") == "message":  # pi
+        role = msg.get("role") or ""
+    else:  # claude: the record type carries the role, tool results included
+        role = msg.get("role") or rec.get("type") or ""
+    blocks = msg.get("content")
+    if role == "user":
+        # Only real text blocks: a claude tool_result block carries "content",
+        # not "text", so _block_text already skips it.
+        return role, _block_text(blocks), []
+    return role, "", _skill_tool_names(blocks)
+
+
+def scan_skill_usage(days: int = 30, roots=None, now=None) -> dict:
+    """Per-skill load counts over the last `days` days, from local session files.
+
+    `roots` is a [(agent, path)] list (tests pass a fixture dir); paths may be
+    absolute or relative to $HOME. A session counts once per skill no matter how
+    many times the skill appears inside it.
+    """
+    now = time.time() if now is None else now
+    cutoff = now - days * 86400
+    home = Path.home()
+    stats = {}  # name -> counters
+    sessions_in_window = 0
+    for agent, rel in _SKILL_SOURCES if roots is None else roots:
+        root = Path(rel) if os.path.isabs(rel) else home / rel
+        if not root.is_dir():
+            continue
+        for path in sorted(root.glob("**/*.jsonl")):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    continue
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            sessions_in_window += 1
+            if b"SKILL.md" not in raw and b"/skill:" not in raw:
+                continue
+
+            def touch(name, field, ts):
+                row = stats.get(name)
+                if row is None:
+                    row = stats[name] = {"loads": 0, "commands": 0, "reads": 0, "last": 0, "sessions": set()}
+                row[field] += 1
+                row["sessions"].add(str(path))
+                if ts and ts > row["last"]:
+                    row["last"] = ts
+
+            for line in raw.split(b"\n"):
+                if b"SKILL.md" not in line and b"/skill:" not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                parsed = _skill_record(agent, rec)
+                if parsed is None:
+                    continue
+                role, text, touched = parsed
+                ts = _entry_ts(rec.get("timestamp"))
+                if ts is not None and ts < cutoff:
+                    continue  # a session file can hold records older than its mtime
+                for name in touched:
+                    touch(name, "reads", ts)
+                if not text or role != "user":
+                    continue  # assistant/developer prose must never count
+                for m in _RE_SKILL_CMD.finditer(text):
+                    touch(m.group(1), "commands", ts)
+                for m in _RE_SKILL_LOAD.finditer(text):
+                    touch(m.group(1), "loads", ts)
+
+    rows = [
+        {
+            "name": name,
+            "sessions": len(row["sessions"]),
+            "loads": row["loads"],
+            "commands": row["commands"],
+            "reads": row["reads"],
+            "lastUsed": _iso(row["last"]),
+        }
+        for name, row in stats.items()
+    ]
+    rows.sort(key=lambda r: (-r["sessions"], -r["loads"], -r["commands"], r["name"]))
+    return {"days": days, "sessionsScanned": sessions_in_window, "total": len(rows), "skills": rows}
+
+
+def skills(days: int = 30) -> dict:
+    """scan_skill_usage cached for one slow period (single-flight via the lock)."""
+    now = time.time()
+    with _skills_lock:
+        hit = _SKILLS_CACHE.get(days)
+        if hit and hit[0] > now:
+            return hit[1]
+        data = scan_skill_usage(days)
+        window = TTL["/api/skills"]
+        _SKILLS_CACHE[days] = (now + window - min(_EXPIRY_MARGIN, window / 4), data)
+        return data
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ccusage-ui/0.2"
 
@@ -858,6 +1052,10 @@ class Handler(BaseHTTPRequestHandler):
             days = max(1, min(366, int(params.get("days", "30"))))
             self._json(sessions(days, period, frm, to))
             return
+        elif path == "/api/skills":
+            days = max(1, min(366, int(params.get("days", "30"))))
+            self._json(skills(days))
+            return
         else:
             self._send(404, b"not found", "text/plain")
             return
@@ -903,8 +1101,8 @@ def main() -> None:
         # back-to-back for no benefit.
         #
         # Only reports the browser asks for on load are pre-warmed: the default
-        # view (today), the always-visible panels (budget=month, 30-day trend)
-        # and the sessions list, which the first tick also requests. Pre-warming
+        # view (today), the always-visible panels (budget=month, 30-day trend,
+        # skills) and the sessions list, which the first tick also requests. Pre-warming
         # sessions matters: otherwise it queues behind the other three cold scans,
         # and a queued run can finish too late to serve the next tick.
         # week/range are omitted on purpose — the UI only fetches them when the
@@ -915,6 +1113,7 @@ def main() -> None:
             lambda: run_ccusage(["monthly", "--last", "1", "--json", "--offline"], TTL["/api/month"]),
             lambda: trend(30),
             lambda: sessions(period="today"),
+            lambda: skills(30),   # local disk scan, no ccusage run
         ]
         threads = [threading.Thread(target=job) for job in jobs]
         for t in threads:
