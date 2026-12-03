@@ -146,6 +146,7 @@ def save_budget(value: float, path: Path | None = None) -> Path:
 # period triggers exactly one fresh scan regardless of how long a scan takes.
 _REFRESH_INTERVAL = 60   # browser poll interval; must match lib/index.html
 _SLOW_INTERVAL = 600     # cadence for the non-default views
+_SKILLS_INTERVAL = 3600  # skill scan: hourly, and it must match lib/index.html
 TTL = {
     "/api/today": _REFRESH_INTERVAL,   # default view: re-scanned every minute
     "/api/week": _SLOW_INTERVAL,
@@ -153,7 +154,7 @@ TTL = {
     "/api/range": _SLOW_INTERVAL,
     "/api/trend": _SLOW_INTERVAL,
     "/api/sessions": _SLOW_INTERVAL,   # the today view overrides this (see sessions())
-    "/api/skills": _SLOW_INTERVAL,     # local session-store scan, not a ccusage run
+    "/api/skills": _SKILLS_INTERVAL,  # local session-store scan, not a ccusage run
 }
 
 # A transient failure is remembered only briefly: long enough that concurrent
@@ -775,35 +776,55 @@ def _basename(raw: str) -> str:
 #
 # ccusage reports tokens and cost, never which skills an agent loaded, so this
 # panel is a DISPLAY-ONLY read of the agents' own session stores (the same
-# exception the Sessions row labels already make). Three signals, each a real
-# load:
-#   load     : the harness injection block `<skill name="X" location="...">` in a
-#              user message — covers `/skill:X` and the model invoking the Skill
-#              tool itself, which is why it is the primary count
-#   command  : `/skill:X` typed in a user message
-#   read     : a read/Read (or Skill) tool call whose target is `<name>/SKILL.md`
-# Only user text and tool-call arguments are searched. Assistant prose and file
+# exception the Sessions row labels already make).
+#
+# A call is one time a skill's instructions entered the context, attributed to the
+# harness that did it:
+#   load : the harness injection block in a user message — `<skill name="X"
+#          location="...">` (pi), `<skill>\n<name>X</name>` (codex), or claude's
+#          `Base directory for this skill: <dir>` preamble. This is what
+#          `/skill:X` produces.
+#   read : the model opening `<name>/SKILL.md` (pi's normal load path), or a
+#          read/Read/Skill tool call naming the skill.
+# A typed `/skill:X` is NOT counted on its own: what puts instructions in the
+# context is the injection block it produces, and pi records the command and that
+# block as two separate user messages — counting both would double every
+# command-driven call. A command that resolved to nothing loaded nothing either.
+# Within one session file a skill counts once per _CALL_WINDOW: pi injects a
+# skill and then reads the same SKILL.md seconds later as part of the same turn,
+# and both records must not read as two calls. A different skill read in that turn
+# (a preflight read) is still its own call, and a new invocation minutes later is
+# counted again.
+#
+# Only user text and tool-call arguments are searched: assistant prose and file
 # contents mention SKILL.md constantly (this repo's own code defines the
-# injection block), and counting those yields numbers in the thousands.
+# injection block), and counting those yields thousands.
 _SKILL_SOURCES = [
     ("pi", ".pi/agent/sessions"),
     ("claude", ".claude/projects"),
     ("codex", ".codex/sessions"),
 ]
-_RE_SKILL_CMD = re.compile(r"/skill:([A-Za-z0-9][A-Za-z0-9_.-]*)")
+# Two injection shapes exist: pi writes `<skill name="X" location="...">`, codex
+# writes a block `<skill>\n<name>X</name>\n<path>...</path>`.
+# Two records of the same turn sit seconds apart; two real invocations do not.
+_CALL_WINDOW = 120
+# Byte pre-filters: a line must carry one of these to be worth parsing at all.
+_SKILL_MARKERS = (b"SKILL.md", b"Base directory for this skill")
 _RE_SKILL_LOAD = re.compile(r'<skill name="([^"\\]+)"')
+_RE_SKILL_BLOCK = re.compile(r"<skill>\s*<name>([^<\s]+)</name>")
+_RE_SKILL_DIR = re.compile(r"Base directory for this skill:\s*(\S+)")
 _RE_SKILL_FILE = re.compile(r"([A-Za-z0-9._-]+)/SKILL\.md$")
 
 # Cached by window: the scan reads every session file in the window (hundreds of
-# MB here), so it follows the slow cadence and is serialised — a second caller
+# MB here), so it is cached for an hour and serialised — a second caller
 # waits for the first scan and then hits the cache instead of rescanning.
 #
-# Why 600s and not the 60s default view: one scan measured on this machine is
+# Why hourly and not the 60s default view: one scan measured on this machine is
 # ~2.9s wall / ~2.1s CPU / ~108MB peak RSS against ~600MB of session logs. At
-# 600s that is ~0.35% of one core; at 60s it would be ~3.5% plus a 108MB spike
+# 3600s that is ~0.06% of one core; at 60s it would be ~3.5% plus a 108MB spike
 # every minute, for a number that changes at most a few times a day. Recomputing
 # per page load is worse still (a reload would pay the full scan), and 24h would
-# hide a skill you just used. So: cached per 10-minute window, warmed at boot.
+# hide a skill you just used. So: cached per hour, warmed at boot.
 _SKILLS_CACHE = {}  # days -> (expires_at, payload)
 _skills_lock = threading.Lock()
 
@@ -1035,7 +1056,7 @@ def _skill_record(agent, rec):
     {"type": "message", "message": {...}}, claude writes {"type": "user"|
     "assistant", "message": {...}}, codex writes {"type": "response_item",
     "payload": {...}} and reads files through the shell (no read tool call), so
-    codex contributes loads and commands only.
+    codex contributes injection blocks only.
     """
     if agent == "codex":
         if rec.get("type") != "response_item":
@@ -1061,13 +1082,13 @@ def _skill_record(agent, rec):
 
 
 def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> dict:
-    """Per-skill load counts over the last `days` days, joined to the inventory.
+    """Per-skill call counts over the last `days` days, joined to the inventory.
 
     `roots` is a [(agent, path)] list (tests pass a fixture dir); paths may be
-    absolute or relative to $HOME. A session counts once per skill no matter how
-    many times the skill appears inside it. Every installed skill is reported
-    even with no activity — that zero is the pruning signal — so `containers`
-    (also fixture-able) supplies the inventory; [] turns it off.
+    absolute or relative to $HOME. A skill counts once per _CALL_WINDOW (120s),
+    the observable proxy for a turn, however many records of that turn touch it. Every installed skill is reported even with no
+    activity — that zero is the pruning signal — so `containers` (also
+    fixture-able) supplies the inventory; [] turns it off.
     """
     now = time.time() if now is None else now
     cutoff = now - days * 86400
@@ -1091,20 +1112,21 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
             cwd = _session_cwd(agent, lines[:40])
             if cwd:
                 cwds.append(cwd)
-            if b"SKILL.md" not in raw and b"/skill:" not in raw:
+            if not any(marker in raw for marker in _SKILL_MARKERS):
                 continue
 
-            def touch(name, field, ts):
+            def touch(name, ts):
                 row = stats.get(name)
                 if row is None:
-                    row = stats[name] = {"loads": 0, "commands": 0, "reads": 0, "last": 0, "sessions": set()}
-                row[field] += 1
-                row["sessions"].add(str(path))
+                    row = stats[name] = {"calls": 0, "by": {}, "last": 0}
+                row["calls"] += 1
+                row["by"][agent] = row["by"].get(agent, 0) + 1
                 if ts and ts > row["last"]:
                     row["last"] = ts
 
+            recent = {}  # name -> ts of the call already counted in this window
             for line in lines:
-                if b"SKILL.md" not in line and b"/skill:" not in line:
+                if not any(marker in line for marker in _SKILL_MARKERS):
                     continue
                 try:
                     rec = json.loads(line)
@@ -1119,22 +1141,30 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
                 ts = _entry_ts(rec.get("timestamp"))
                 if ts is not None and ts < cutoff:
                     continue  # a session file can hold records older than its mtime
-                for name in touched:
-                    touch(name, "reads", ts)
+                def call(name, ts):
+                    prev = recent.get(name)
+                    if ts is not None and prev is not None and ts - prev <= _CALL_WINDOW:
+                        return  # same turn: the injection and its read are one call
+                    touch(name, ts)
+                    if ts is not None:
+                        recent[name] = ts
+
+                for name in dict.fromkeys(touched):
+                    call(name, ts)
                 if not text or role != "user":
                     continue  # assistant/developer prose must never count
-                for m in _RE_SKILL_CMD.finditer(text):
-                    touch(m.group(1), "commands", ts)
-                for m in _RE_SKILL_LOAD.finditer(text):
-                    touch(m.group(1), "loads", ts)
+                names = set(_RE_SKILL_LOAD.findall(text)) | set(_RE_SKILL_BLOCK.findall(text))
+                # claude names the skill by its directory, not by a skill name.
+                names.update(os.path.basename(d.rstrip("/")) for d in _RE_SKILL_DIR.findall(text))
+                for name in names:
+                    if name:
+                        call(name, ts)
 
     rows = {
         name: {
             "name": name,
-            "sessions": len(row["sessions"]),
-            "loads": row["loads"],
-            "commands": row["commands"],
-            "reads": row["reads"],
+            "calls": row["calls"],
+            "byHarness": row["by"],
             "lastUsed": _iso(row["last"]),
         }
         for name, row in stats.items()
@@ -1143,10 +1173,8 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
     for name, info in installed_skills(cwds, containers=containers).items():
         row = rows.pop(name, None) or {
             "name": name,
-            "sessions": 0,
-            "loads": 0,
-            "commands": 0,
-            "reads": 0,
+            "calls": 0,
+            "byHarness": {},
             "lastUsed": "",
         }
         row.update(
@@ -1157,10 +1185,10 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
     for row in rows.values():  # used, but not installed here (removed, or a subagent's own)
         row.update({"installed": False, "cost": 0, "disabled": False, "source": "", "path": ""})
         merged.append(row)
-    # Usage first, then cost: the never-used tail is ordered by what it costs the
+    # Calls first, then cost: the never-called tail is ordered by what it costs the
     # system prompt every turn, i.e. by what deleting it would buy back.
-    merged.sort(key=lambda r: (-r["sessions"], -r["cost"], r["name"]))
-    unused = [r for r in merged if r["installed"] and not r["sessions"]]
+    merged.sort(key=lambda r: (-r["calls"], -r["cost"], r["name"]))
+    unused = [r for r in merged if r["installed"] and not r["calls"]]
     return {
         "days": days,
         "sessionsScanned": sessions_in_window,
@@ -1174,7 +1202,7 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
 
 
 def skills(days: int = 30) -> dict:
-    """scan_skill_usage cached for one slow period (single-flight via the lock)."""
+    """scan_skill_usage cached for one hourly period (single-flight via the lock)."""
     now = time.time()
     with _skills_lock:
         hit = _SKILLS_CACHE.get(days)

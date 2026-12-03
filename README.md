@@ -37,9 +37,9 @@ It auto-refreshes while you work, so you can *see* spend happen instead of runni
 Only the view you're looking at is polled: **Today** (the default) refreshes every 60s;
 **Week / Month / Custom Range** refresh every 10 minutes. Leaving the dashboard on Today
 never re-scans the longer periods in the background. The **Skills** panel is the one report
-ccusage cannot answer, so it is computed from the local session stores and cached for 10
-minutes server-side — a scan costs ~2s of CPU and reads the window's session logs, which is
-why it is not polled every minute and never recomputed per page load.
+ccusage cannot answer, so it is computed from the local session stores and cached for an
+hour server-side — a scan costs ~2s of CPU and reads the window's session logs, which is why
+it is not polled every minute and never recomputed per page load.
 
 Because it shells out to `ccusage` for every cost and token number, **cost estimates are always identical
 to what ccusage itself reports** — the source you already trust.
@@ -85,7 +85,7 @@ launcher exits and the server keeps running, so you can close the terminal. Use
 | **30-day trend** | daily cost bar chart (hover for values, weekends marked) |
 | **Sessions** | per-session rows sorted by cost, in three lines: **the label** (`git branch ?? workdir name ?? time`), the fixed fields (local time, session id, agent, driving model, tokens/cache), and — when the session file has one — a grey one-line preview of its first prompt. Shares the top time-filter tabs (today/week/month/custom) |
 | **Budget alert** | monthly cap (default $300) — green <80%, yellow <100%, red ≥100%. Double-click the pill (or the cap in the bar) to edit it; set 0 to turn the alert off |
-| **Skills** | skill call statistics for the last 30 days: every installed skill, the sessions it appeared in (bar), how many harness-injected loads, `SKILL.md` reads and typed `/skill:` commands each one had, when it was last used, and **how many installed skills were called 0 times** — the pruning list. Each row also carries its system-prompt metadata cost (`name` + `description` chars). Installed inventory covers `~/.pi/agent/skills`, `~/.agents/skills`, package-bundled skills (`npm`/`git` plugins), and the `.pi/skills` + `.agents/skills` of every repo the session logs mention; each root's `.ignore`/`.gitignore` is honoured, and `disable-model-invocation: true` skills are marked `model-off` (cost 0) instead of dropped. Read from the agents' local session files (pi, claude, codex) — ccusage reports no skill data. Follows the slow (10 min) cadence |
+| **Skills** | skill call statistics for the last 30 days, one row per installed skill: **which harness called it** (pi / claude / codex, with per-harness counts), **how many calls in total**, and **when it was last called**. Skills that were never called are listed too, as `0 calls` — that is the pruning list, and the header says how many there are. `disable-model-invocation: true` skills are marked `model-off` (they never enter the system prompt and can only be run by hand); hover a row for its file path and its system-prompt metadata cost (`name` + `description` chars). Installed inventory covers `~/.pi/agent/skills`, `~/.agents/skills`, package-bundled skills (`npm`/`git` plugins), and the `.pi/skills` + `.agents/skills` of every repo the session logs mention, honouring each root's `.ignore`/`.gitignore`. A **call** is one time the skill's instructions entered the context: a harness-injected skill block, or the model reading its `SKILL.md` — records seconds apart in the same turn count once (invocations under two minutes apart collapse), and codex loads done through shell `cat` are not visible. Read from the agents' local session files — ccusage reports no skill data. Refreshed hourly, not with the view tick |
 
 A cap edited in the page is saved to `$XDG_CONFIG_HOME/ccusage-dashboard/config.json`
 (or `~/.config/ccusage-dashboard/config.json`) and restored on the next launch.
@@ -93,7 +93,7 @@ A cap edited in the page is saved to `$XDG_CONFIG_HOME/ccusage-dashboard/config.
 
 All costs in USD. **Cache hit rate** is the standard input-side metric:
 `cacheReadTokens / (cacheReadTokens + non-cached inputTokens)`. Auto-refresh every 60s on the
-default Today view (10 min for the other views; budget + trend + skills 10 min).
+default Today view (10 min for the other views; budget + trend 10 min; skills hourly).
 
 ## Update check (opt-out, purely manual)
 

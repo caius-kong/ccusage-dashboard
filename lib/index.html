@@ -443,25 +443,31 @@ function renderSkills(d){
     ? `Last 30 days skill call statistics — ${installed} installed, ${unused} never called.`
     : "";
   if(!list.length){$("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';return;}
-  const max=Math.max(...list.map(s=>s.sessions||0),1);
+  const max=Math.max(...list.map(s=>s.calls||0),1);
   $("skillsList").innerHTML=list.map(s=>{
-    const pct=((s.sessions||0)/max)*100;
-    const used=(s.loads||0)+(s.reads||0)+(s.commands||0)+(s.sessions||0)>0;
-    const tag=s.disabled
-      ? `<span class="pill" title="disable-model-invocation: true — kept out of the system prompt, so it costs 0 chars">model-off</span>`
-      : (s.installed?`<span class="pill" title="${escAttr(s.path)}">${esc(s.source)}</span>`
-                   : `<span class="pill" title="seen in the session logs, not installed here (removed, or a subagent's own)">not installed</span>`);
+    const pct=((s.calls||0)/max)*100;
+    const tags=[
+      s.disabled?`<span class="pill" title="disable-model-invocation: true — kept out of the system prompt, only ever run by hand">model-off</span>`:"",
+      s.installed?"":`<span class="pill" title="seen in the session logs, not installed here (removed, or a subagent's own)">not installed</span>`,
+    ].filter(Boolean).join(" ");
+    // Where to find (or delete) it, plus its prompt metadata cost — secondary, so
+    // it lives in the tooltip rather than on the row. A log-only skill has no file
+    // here, so its "cost" is meaningless and is left out.
+    const where=[
+      s.installed?s.source:"seen in the session logs only",
+      s.path,
+      s.installed?(s.disabled?`${s.cost} chars (not injected)`:`${s.cost} chars`):"",
+    ].filter(Boolean).join(" · ");
+    // Harnesses that loaded it, busiest first — the "who calls this" answer.
+    const by=Object.entries(s.byHarness||{}).sort((a,b)=>b[1]-a[1])
+      .map(([k,v])=>`<span title="${escAttr(k)} loaded it ${v} time${v===1?"":"s"}">${esc(k)} ${v}</span>`)
+      .join('<span class="sep">·</span>');
     const aux=[
-      s.disabled
-        ? `<span title="metadata chars — not injected into the system prompt, so the prompt cost is 0">${fmtTok(s.cost)} chars raw</span>`
-        : `<span title="system-prompt cost: name + description">${fmtTok(s.cost)} chars</span>`,
-      used?`<span title="harness-injected skill blocks">${s.loads} loads</span>`:"",
-      used?`<span title="SKILL.md opened by the model">${s.reads} reads</span>`:"",
-      used?`<span title="/skill:Name typed by you">${s.commands} /skill:</span>`:"",
-      s.lastUsed?`<span title="last used ${escAttr(s.lastUsed)}">last ${esc(fmtWhen(s.lastUsed))}</span>`:`<span>never used</span>`,
+      by,
+      s.lastUsed?`<span title="last call ${escAttr(s.lastUsed)}">last ${esc(fmtWhen(s.lastUsed))}</span>`:`<span>never called</span>`,
     ].filter(Boolean).join('<span class="sep">·</span>');
-    const right=s.sessions?`${s.sessions} session${s.sessions===1?"":"s"}`:"unused";
-    return `<div class="row${used?"":" idle"}"><div class="row-top"><span class="name">${esc(s.name)} ${tag}</span><span class="cost">${right}</span></div>
+    const right=s.calls?`${s.calls} call${s.calls===1?"":"s"}`:"0 calls";
+    return `<div class="row${s.calls?"":" idle"}"><div class="row-top"><span class="name" title="${escAttr(where)}">${esc(s.name)} ${tags}</span><span class="cost">${right}</span></div>
       <div class="toks">${aux}</div>
       <div class="bar"><div style="width:${Math.max(pct,1.2)}%"></div></div></div>`;
   }).join("");
@@ -567,11 +573,15 @@ function drawTrend(days){
 //   today (the default)  -> every 60s   — this is the view people watch live
 //   week / month / range -> every 600s  — switching to one is a deliberate act
 //   budget pill + 30-day trend (always visible) -> every 600s
+//   skills (always visible) -> every 3600s: its scan reads every session file in
+//   the window, so an hourly cache is the cheapest cadence that still notices a
+//   skill you started using today. Must match _SKILLS_INTERVAL in server.py.
 // Inactive views are never fetched in the background: leaving the tab on "today"
 // does not keep re-scanning monthly/weekly data, which used to cost a full
 // ccusage run each.
 const VIEW_MS={today:60000, week:600000, month:600000, range:600000};
 const AUX_MS=600000;
+const SKILLS_MS=3600000;
 let viewTimer=null;
 
 async function fetchMonth(){
@@ -609,15 +619,17 @@ async function tick(){                 // the active view + the sessions panel
   }catch(e){dot.className="dot err";st.textContent="error: "+e.message;}
 }
 
-async function auxTick(){              // always-visible panels: budget + 30d trend + skills
+async function auxTick(){              // always-visible panels: budget + 30d trend
   try{
-    // Independent endpoints again: fetch all, then render. A failing skills scan
-    // must not blank the budget pill and trend, which are fetched from ccusage.
-    const [month,trend,skl]=await Promise.all([fetchMonth(), fetchTrend(), fetchSkills().catch(()=>null)]);
+    // Independent endpoints again: fetch all, then render.
+    const [month,trend]=await Promise.all([fetchMonth(), fetchTrend()]);
     applyBudget(month);
     renderTrend(trend);
-    if(skl)renderSkills(skl);
   }catch(e){/* status is reported by tick() */}
+}
+
+async function loadSkills(){           // hourly: the scan reads the session logs
+  try{renderSkills(await fetchSkills());}catch(e){/* reported by tick() */}
 }
 
 // The poll rate follows the active view, so switching tabs re-arms the timer.
@@ -664,8 +676,10 @@ $("updOk").addEventListener("click",hideUpdModal);
 $("updModal").addEventListener("click",(e)=>{if(e.target.id==="updModal")hideUpdModal();});
 
 refreshView();            // active view (own cadence) + sessions; re-arms per view
-auxTick();                // budget pill + 30-day trend + skills (slow cadence)
+auxTick();                // budget pill + 30-day trend (slow cadence)
 setInterval(auxTick, AUX_MS);
+loadSkills();             // skills panel: hourly, not tied to the view cadence
+setInterval(loadSkills, SKILLS_MS);
 window.addEventListener("resize",()=>{if($("trendChart").width)loadTrend();});
 </script>
 </body>

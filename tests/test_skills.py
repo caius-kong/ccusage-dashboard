@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Skill-usage panel: the 30-day skill frequency read from local session stores.
+"""Skill-usage panel: the 30-day call counts read from local session stores.
 
 ccusage reports tokens and cost, never which skills an agent loaded, so this
-panel reads the agents' own session files. These tests pin the three signals and
-— more importantly — the two ways the count was inflated while it was written:
+panel reads the agents' own session files. A call is an injection block or a
+read of a skill's `SKILL.md`, and these tests pin that plus the ways the count was
+inflated while it was written:
 
   1. counting `<skill name=...>` inside *tool results*: this repo's own code
      defines that injection block, so every session that touched the harness
      source counted as a load;
   2. counting `/skill:name` inside assistant prose and file contents, which
-     produced thousands of phantom invocations.
+     produced thousands of phantom invocations;
+  3. counting a typed `/skill:X` and the injection block it produces as two
+     calls, and counting an injection plus the same turn's read of the file as
+     two more.
 
 Each fixture session file is written into a temp dir and passed as `roots`, so
 the real ~/.pi, ~/.claude and ~/.codex stores are never read.
@@ -34,6 +38,13 @@ DAY = 86400.0
 NOW = 1_800_000_000.0  # fixed clock: no test depends on the wall clock
 FRESH = "2027-01-10T12:00:00.000Z"  # inside the 30-day window at NOW
 STALE = "2026-10-01T12:00:00.000Z"  # well outside it
+
+
+def load(name: str, ts: str = FRESH) -> dict:
+    """A pi skill-injection record: what actually puts a skill in the context."""
+    return {"type": "message", "timestamp": ts,
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": f'<skill name="{name}" location="/s/{name}/SKILL.md">\\nbody\\n</skill>'}]}}
 
 
 def iso(epoch: float) -> str:
@@ -76,8 +87,8 @@ class SkillScanTest(unittest.TestCase):
                 return row
         self.fail(f"{name} missing from {[r['name'] for r in data['skills']]}")
 
-    # --- the three signals -------------------------------------------------
-    def test_pi_injected_skill_block_counts_as_a_load(self) -> None:
+    # --- what counts as a call ----------------------------------------------
+    def test_pi_injected_skill_block_counts_as_a_call(self) -> None:
         """pi injects a loaded skill as a user message; that is the primary count."""
         self._write(
             "proj/a.jsonl",
@@ -88,18 +99,32 @@ class SkillScanTest(unittest.TestCase):
             ],
         )
         row = self._row(self._scan(), "skill-gate")
-        self.assertEqual((row["loads"], row["commands"], row["reads"], row["sessions"]), (1, 0, 0, 1))
+        self.assertEqual((row["calls"], row["byHarness"]), (1, {"pi": 1}))
 
-    def test_slash_command_counts_as_a_command(self) -> None:
+    def test_typed_command_and_its_injection_are_one_call(self) -> None:
+        """pi writes `/skill:X` and the injection block it produces as two records."""
         self._write(
             "proj/b.jsonl",
             [{"type": "message", "timestamp": FRESH,
-              "message": {"role": "user", "content": "/skill:grilling is this plan sound?"}}],
+              "message": {"role": "user", "content": "/skill:grilling is this plan sound?"}},
+             {"type": "message", "timestamp": FRESH,
+              "message": {"role": "user", "content": [
+                  {"type": "text",
+                   "text": '<skill name="grilling" location="/s/grilling/SKILL.md">\nbody\n</skill>\n\nis this plan sound?'}]}}],
         )
         row = self._row(self._scan(), "grilling")
-        self.assertEqual((row["commands"], row["loads"], row["sessions"]), (1, 0, 1))
+        self.assertEqual((row["calls"], row["byHarness"]), (1, {"pi": 1}))
 
-    def test_reading_a_skill_file_counts_as_a_read(self) -> None:
+    def test_command_that_loaded_nothing_is_not_a_call(self) -> None:
+        """`/skill:X` for a skill that never resolved put no instructions in context."""
+        self._write(
+            "proj/b2.jsonl",
+            [{"type": "message", "timestamp": FRESH,
+              "message": {"role": "user", "content": "/skill:ghost do something"}}],
+        )
+        self.assertEqual(self._scan()["total"], 0)
+
+    def test_reading_a_skill_file_counts_as_a_call(self) -> None:
         self._write(
             "proj/c.jsonl",
             [{"type": "message", "timestamp": FRESH,
@@ -108,7 +133,57 @@ class SkillScanTest(unittest.TestCase):
                    "arguments": {"path": "/Users/x/.agents/skills/ponytail/SKILL.md"}}]}}],
         )
         row = self._row(self._scan(), "ponytail")
-        self.assertEqual((row["reads"], row["loads"], row["sessions"]), (1, 0, 1))
+        self.assertEqual((row["calls"], row["byHarness"]), (1, {"pi": 1}))
+
+    def test_injection_then_read_of_the_same_skill_in_one_turn_is_one_call(self) -> None:
+        """pi injects the skill, then the model also reads its file — one call."""
+        self._write(
+            "proj/pi-turn.jsonl",
+            [load("skill-gate"),
+             {"type": "message", "timestamp": FRESH,
+              "message": {"role": "assistant", "content": [
+                  {"type": "toolCall", "name": "read",
+                   "arguments": {"path": "/s/skill-gate/SKILL.md"}}]}}],
+        )
+        self.assertEqual(self._row(self._scan(), "skill-gate")["calls"], 1)
+
+    def test_a_different_skill_read_in_the_same_turn_still_counts(self) -> None:
+        """A preflight read of another skill is its own call, not part of the first."""
+        self._write(
+            "proj/pi-preflight.jsonl",
+            [load("skill-gate"),
+             {"type": "message", "timestamp": FRESH,
+              "message": {"role": "assistant", "content": [
+                  {"type": "toolCall", "name": "read",
+                   "arguments": {"path": "/s/skill-creator/SKILL.md"}}]}}],
+        )
+        data = self._scan()
+        self.assertEqual(self._row(data, "skill-gate")["calls"], 1)
+        self.assertEqual(self._row(data, "skill-creator")["calls"], 1)
+
+    def test_a_later_invocation_counts_again(self) -> None:
+        """Only records seconds apart are one turn; a later call is a second call."""
+        first, later = iso(NOW - DAY), iso(NOW - DAY + 600)
+        self._write(
+            "proj/pi-two-turns.jsonl",
+            [load("herdr", first),
+             {"type": "message", "timestamp": later,
+              "message": {"role": "assistant", "content": [
+                  {"type": "toolCall", "name": "read", "arguments": {"path": "/s/herdr/SKILL.md"}}]}}],
+        )
+        self.assertEqual(self._row(self._scan(), "herdr")["calls"], 2)
+
+    def test_two_reads_of_the_same_skill_seconds_apart_are_one_call(self) -> None:
+        self._write(
+            "proj/pi-same-turn.jsonl",
+            [{"type": "message", "timestamp": iso(NOW - DAY),
+              "message": {"role": "assistant", "content": [
+                  {"type": "toolCall", "name": "read", "arguments": {"path": "/s/herdr/SKILL.md"}}]}},
+             {"type": "message", "timestamp": iso(NOW - DAY + 10),
+              "message": {"role": "assistant", "content": [
+                  {"type": "toolCall", "name": "read", "arguments": {"path": "/s/herdr/SKILL.md"}}]}}],
+        )
+        self.assertEqual(self._row(self._scan(), "herdr")["calls"], 1)
 
     def test_claude_read_and_skill_tool_shapes_are_understood(self) -> None:
         """claude nests tool calls as tool_use/input and names the Skill tool."""
@@ -122,18 +197,43 @@ class SkillScanTest(unittest.TestCase):
             ],
         )
         data = self._scan(roots=[("claude", self.tmp)])
-        self.assertEqual(self._row(data, "cloudtrans")["reads"], 1)
-        self.assertEqual(self._row(data, "herdr")["reads"], 1)
+        self.assertEqual(self._row(data, "cloudtrans")["byHarness"], {"claude": 1})
+        self.assertEqual(self._row(data, "herdr")["byHarness"], {"claude": 1})
 
-    def test_codex_response_item_shape_is_understood(self) -> None:
+    def test_claude_base_directory_injection_counts_as_a_call(self) -> None:
+        """claude names the skill by directory, in a record with no SKILL.md in it."""
+        self._write(
+            "p/claude-skill.jsonl",
+            [{"type": "user", "timestamp": FRESH,
+              "message": {"role": "user", "content": [
+                  {"type": "text",
+                   "text": "Base directory for this skill: /Users/x/.claude/skills/cloudtrans\n\n# CloudTrans Operations Manual"}]}}],
+        )
+        row = self._row(self._scan(roots=[("claude", self.tmp)]), "cloudtrans")
+        self.assertEqual((row["calls"], row["byHarness"]), (1, {"claude": 1}))
+
+    def test_skill_tool_and_read_of_the_same_skill_in_one_message_is_one_call(self) -> None:
+        self._write(
+            "p/one-message.jsonl",
+            [{"type": "assistant", "timestamp": FRESH,
+              "message": {"role": "assistant", "content": [
+                  {"type": "tool_use", "name": "Skill", "input": {"skill": "herdr"}},
+                  {"type": "tool_use", "name": "Read", "input": {"file_path": "/s/herdr/SKILL.md"}}]}}],
+        )
+        row = self._row(self._scan(roots=[("claude", self.tmp)]), "herdr")
+        self.assertEqual(row["calls"], 1)
+
+    def test_codex_skill_block_shape_is_understood(self) -> None:
+        """codex injects `<skill>\n<name>X</name>\n<path>...</path>`, not the attribute form."""
         self._write(
             "2027/01/10/rollout-x.jsonl",
             [{"type": "response_item", "timestamp": FRESH,
               "payload": {"type": "message", "role": "user", "content": [
-                  {"type": "input_text", "text": '<skill name="cloudtrans" location="/s/cloudtrans/SKILL.md">'}]}}],
+                  {"type": "input_text",
+                   "text": "<skill>\n<name>cloudtrans</name>\n<path>/s/cloudtrans/SKILL.md</path>\nbody\n</skill>"}]}}],
         )
         row = self._row(self._scan(roots=[("codex", self.tmp)]), "cloudtrans")
-        self.assertEqual(row["loads"], 1)
+        self.assertEqual((row["calls"], row["byHarness"]), (1, {"codex": 1}))
 
     def test_codex_assistant_message_text_is_not_counted(self) -> None:
         """codex nests messages like pi, so its role gate must hold too."""
@@ -176,7 +276,7 @@ class SkillScanTest(unittest.TestCase):
         self.assertEqual(self._scan()["total"], 0)
 
     # --- window + session counting ----------------------------------------
-    def test_one_session_counts_once_however_often_it_loads(self) -> None:
+    def test_repeated_block_in_one_message_is_one_call(self) -> None:
         self._write(
             "proj/h.jsonl",
             [{"type": "message", "timestamp": FRESH,
@@ -184,16 +284,12 @@ class SkillScanTest(unittest.TestCase):
                   {"type": "text", "text": '<skill name="herdr" location="/s/herdr/SKILL.md">' * 3}]}}],
         )
         row = self._row(self._scan(), "herdr")
-        self.assertEqual((row["loads"], row["sessions"]), (3, 1))
+        self.assertEqual(row["calls"], 1)
 
-    def test_same_skill_in_two_sessions_counts_two_sessions(self) -> None:
+    def test_calls_are_counted_across_sessions(self) -> None:
         for name in ("i", "j"):
-            self._write(
-                f"proj/{name}.jsonl",
-                [{"type": "message", "timestamp": FRESH,
-                  "message": {"role": "user", "content": "/skill:herdr"}}],
-            )
-        self.assertEqual(self._row(self._scan(), "herdr")["sessions"], 2)
+            self._write(f"proj/{name}.jsonl", [load("herdr")])
+        self.assertEqual(self._row(self._scan(), "herdr")["calls"], 2)
 
     def test_records_older_than_the_window_are_ignored(self) -> None:
         """A live session file can be touched today and still hold old records."""
@@ -216,24 +312,16 @@ class SkillScanTest(unittest.TestCase):
         self.assertEqual(data["total"], 0)
         self.assertEqual(data["sessionsScanned"], 0)
 
-    def test_rows_are_ranked_by_sessions_then_loads(self) -> None:
-        self._write("proj/m.jsonl", [
-            {"type": "message", "timestamp": FRESH, "message": {"role": "user", "content": "/skill:rare"}},
-        ])
+    def test_rows_are_ranked_by_calls(self) -> None:
+        self._write("proj/m.jsonl", [load("rare")])
         for n in ("n", "o"):
-            self._write(f"proj/{n}.jsonl", [
-                {"type": "message", "timestamp": FRESH,
-                 "message": {"role": "user", "content": '<skill name="common" location="/s/common/SKILL.md">'}},
-            ])
+            self._write(f"proj/{n}.jsonl", [load("common")])
         names = [r["name"] for r in self._scan()["skills"]]
         self.assertEqual(names, ["common", "rare"])
 
     def test_last_used_is_the_newest_record(self) -> None:
         older, newer = iso(NOW - 5 * DAY), iso(NOW - 1 * DAY)
-        self._write("proj/p.jsonl", [
-            {"type": "message", "timestamp": older, "message": {"role": "user", "content": "/skill:grilling"}},
-            {"type": "message", "timestamp": newer, "message": {"role": "user", "content": "/skill:grilling"}},
-        ])
+        self._write("proj/p.jsonl", [load("grilling", older), load("grilling", newer)])
         row = self._row(self._scan(), "grilling")
         self.assertEqual(row["lastUsed"], iso(NOW - 1 * DAY).replace(".000Z", "Z"))
 
@@ -277,7 +365,7 @@ class SkillInventoryTest(unittest.TestCase):
     def test_never_used_skill_is_reported_as_zero_not_missing(self) -> None:
         self._skill("unused-skill", "unused description")
         row = self._scan()["skills"][0]
-        self.assertEqual((row["name"], row["sessions"], row["lastUsed"]), ("unused-skill", 0, ""))
+        self.assertEqual((row["name"], row["calls"], row["byHarness"], row["lastUsed"]), ("unused-skill", 0, {}, ""))
         self.assertTrue(row["installed"])
 
     def test_cost_is_name_plus_description(self) -> None:
@@ -313,17 +401,15 @@ class SkillInventoryTest(unittest.TestCase):
 
     def test_usage_joins_onto_the_inventory_row(self) -> None:
         self._skill("grilling", "press the user on a plan")
-        self._session([{"type": "message", "timestamp": FRESH,
-                        "message": {"role": "user", "content": "/skill:grilling"}}])
+        self._session([load("grilling")])
         row = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"][0]
         self.assertEqual(
-            (row["sessions"], row["commands"], row["cost"]),
-            (1, 1, len("grilling") + len("press the user on a plan")),
+            (row["calls"], row["byHarness"], row["cost"]),
+            (1, {"pi": 1}, len("grilling") + len("press the user on a plan")),
         )
 
     def test_log_only_skill_is_kept_and_marked_uninstalled(self) -> None:
-        self._session([{"type": "message", "timestamp": FRESH,
-                        "message": {"role": "user", "content": "/skill:deleted-skill"}}])
+        self._session([load("deleted-skill")])
         row = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"][0]
         self.assertEqual((row["name"], row["installed"], row["cost"]), ("deleted-skill", False, 0))
 
@@ -331,8 +417,7 @@ class SkillInventoryTest(unittest.TestCase):
         """Usage first, then cost: the pruning list starts with the priciest dead weight."""
         self._skill("cheap", "x")
         self._skill("expensive", "a much longer description here")
-        self._session([{"type": "message", "timestamp": FRESH,
-                        "message": {"role": "user", "content": "/skill:cheap"}}])
+        self._session([load("cheap")])
         names = [r["name"] for r in
                  server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"]]
         self.assertEqual(names, ["cheap", "expensive"])
@@ -341,8 +426,7 @@ class SkillInventoryTest(unittest.TestCase):
         self._skill("used", "a" * 10)
         self._skill("dead", "b" * 20)
         self._skill("dead-but-off", "c" * 30, "disable-model-invocation: true\n")
-        self._session([{"type": "message", "timestamp": FRESH,
-                        "message": {"role": "user", "content": "/skill:used"}}])
+        self._session([load("used")])
         data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
         self.assertEqual((data["installed"], data["unused"]), (3, 2))
         self.assertEqual(data["promptCost"], (4 + 10) + (4 + 20))
@@ -355,9 +439,8 @@ class SkillInventoryTest(unittest.TestCase):
             "null\n42\n[1, 2]\n"
             # a bare JSON string that DOES carry the marker: only the guard in the
             # record loop (not the byte pre-filter) can keep this from raising
-            '"try /skill:ghost"\n'
-            + json.dumps({"type": "message", "timestamp": FRESH,
-                          "message": {"role": "user", "content": "/skill:survivor"}}) + "\n",
+            '"look at /s/ghost/SKILL.md"\n'
+            + json.dumps(load("survivor")) + "\n",
             encoding="utf-8",
         )
         os.utime(path, (NOW - DAY, NOW - DAY))
@@ -401,14 +484,13 @@ class SkillInventoryTest(unittest.TestCase):
             "---\nname: local-skill\ndescription: repo-local\n---\n", encoding="utf-8"
         )
         self._session([{"type": "session", "cwd": str(repo), "timestamp": FRESH},
-                       {"type": "message", "timestamp": FRESH,
-                        "message": {"role": "user", "content": "/skill:local-skill"}}])
+                       load("local-skill")])
         data = server.scan_skill_usage(
             30, roots=[("pi", self.tmp)], now=NOW,
             containers=server.project_skill_containers([str(repo)]),
         )
         row = next(r for r in data["skills"] if r["name"] == "local-skill")
-        self.assertEqual((row["installed"], row["source"], row["sessions"]), (True, "project", 1))
+        self.assertEqual((row["installed"], row["source"], row["calls"]), (True, "project", 1))
 
 
 class SkillCacheTest(unittest.TestCase):
@@ -432,7 +514,7 @@ class SkillCacheTest(unittest.TestCase):
         server.skills(30)
         self.assertEqual(self.calls, 1)
 
-    def test_cache_expires_after_the_slow_period(self) -> None:
+    def test_cache_expires_after_one_period(self) -> None:
         server.scan_skill_usage = self._count
         server.skills(30)
         expires_at = server._SKILLS_CACHE[30][0]
@@ -448,8 +530,9 @@ class SkillWiringTest(unittest.TestCase):
     def setUp(self) -> None:
         self.html = (Path(__file__).resolve().parent.parent / "lib" / "index.html").read_text(encoding="utf-8")
 
-    def test_endpoint_uses_the_slow_cadence(self) -> None:
-        self.assertEqual(server.TTL["/api/skills"], server._SLOW_INTERVAL)
+    def test_endpoint_uses_the_hourly_cadence(self) -> None:
+        self.assertEqual(server.TTL["/api/skills"], server._SKILLS_INTERVAL)
+        self.assertGreater(server._SKILLS_INTERVAL, server._SLOW_INTERVAL)
 
     def test_scan_does_not_shell_out_to_ccusage(self) -> None:
         """Skill data is not a ccusage report; it must not consume a run slot."""
@@ -458,13 +541,15 @@ class SkillWiringTest(unittest.TestCase):
         self.assertNotIn("run_ccusage", block)
         self.assertNotIn("subprocess", block)
 
-    def test_frontend_polls_the_panel_on_the_aux_cadence(self) -> None:
+    def test_frontend_polls_the_panel_hourly_not_with_the_view(self) -> None:
         self.assertIn("/api/skills?days=30", self.html)
         self.assertIn("renderSkills(", self.html)
-        # fetched with the other always-visible panels, not on the view timer
+        # its own hourly timer: the scan reads the session logs, so it must not ride
+        # the 60s view tick or the 10-minute budget/trend tick
+        self.assertIn(f"const SKILLS_MS={server._SKILLS_INTERVAL * 1000}", self.html)
+        self.assertIn("setInterval(loadSkills, SKILLS_MS)", self.html)
         aux = self.html[self.html.index("async function auxTick"):]
-        self.assertIn("fetchSkills()", aux[: aux.index("}")])
-        self.assertIn(f"const AUX_MS={server._SLOW_INTERVAL * 1000}", self.html)
+        self.assertNotIn("fetchSkills()", aux[: aux.index("}")])
 
     def test_panel_has_an_empty_state(self) -> None:
         self.assertIn('id="skillsList"', self.html)
