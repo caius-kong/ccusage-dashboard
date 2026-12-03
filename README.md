@@ -164,6 +164,10 @@ python3 lib/server.py --port 8899   # repo server + repo lib/index.html
 node bin/ccusage-ui.js --port 8899  # same, through the launcher
 ```
 
+The launcher defaults to 8799 too, and it replaces an older server on that port — so always
+pass `--port 8899` while developing, or you will quietly put this checkout's files on 8799 and
+lose the "published copy" distinction.
+
 Order of proof: run the tests (`python3 -m unittest discover -s tests`), accept the change on
 the dev port, then release (Actions → Publish to npm), then redeploy and accept on 8799.
 
