@@ -22,6 +22,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import glob
 import json
 import math
 import os
@@ -798,6 +800,182 @@ _RE_SKILL_FILE = re.compile(r"([A-Za-z0-9._-]+)/SKILL\.md$")
 _SKILLS_CACHE = {}  # days -> (expires_at, payload)
 _skills_lock = threading.Lock()
 
+# --- Installed skill inventory: the denominator of the usage panel ---
+#
+# The log scan can only report skills that were USED: a skill nobody has loaded
+# is absent, not zero — and those are exactly the ones worth pruning. So the
+# inventory supplies the other side of the join, walking the same roots the
+# harness loads skills from: the two personal trees, package-bundled skills
+# (npm plugins and git-installed plugins), and the project-level trees of the
+# working directories the session logs mention (the only way the dashboard can
+# know which repos are in play).
+_SKILL_CONTAINERS = [
+    ("pi", ".pi/agent/skills"),
+    ("agents", ".agents/skills"),
+    ("npm", ".pi/agent/npm/node_modules/*/skills"),
+    ("npm", ".pi/agent/npm/node_modules/*/*/skills"),
+    ("git", ".pi/agent/git/*/*/*/skills"),
+]
+_PROJECT_CONTAINERS = (".pi/skills", ".agents/skills")
+_MAX_PROJECT_CWDS = 40  # bounds the inventory walk on a machine with many repos
+_FRONTMATTER_LIMIT = 8192
+
+
+def _skill_frontmatter(path) -> dict:
+    """name / description / disable-model-invocation from a SKILL.md's frontmatter.
+
+    A hand-rolled subset of YAML (no third-party parser allowed): `key: value`,
+    quoted scalars, and the folded (`>`) / literal (`|`) block scalars that a fifth
+    of the installed skills use for their description. Anything else is ignored
+    rather than guessed at.
+    """
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
+            head = fh.read(_FRONTMATTER_LIMIT)
+    except OSError:
+        return {}
+    if not head.startswith("---"):
+        return {}
+    end = head.find("\n---", 3)
+    if end == -1:
+        return {}
+    out, lines, i = {}, head[3:end].splitlines(), 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if not line.strip() or line[:1] in (" ", "\t") or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key, value = key.strip(), value.strip()
+        if value in ("|", "|-", "|+", ">", ">-", ">+") or not value:
+            block = []
+            while i < len(lines) and (not lines[i].strip() or lines[i][:1] in (" ", "\t")):
+                block.append(lines[i].strip())
+                i += 1
+            value = ("\n" if value.startswith("|") else " ").join(block).strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in ('"', "'"):
+            quoted, value = value[0], value[1:-1]
+            if quoted == '"':
+                value = value.replace('\\"', '"').replace("\\\\", "\\")
+        out[key] = value
+    return out
+
+
+def _ignore_patterns(root: Path) -> list[str]:
+    """gitignore-style patterns from a skill root's .ignore / .gitignore.
+
+    Only the subset that matters here: comments and negations are skipped and a
+    trailing '/' marks a directory. A pattern matches a candidate's relative path
+    or any single path segment.
+    """
+    pats = []
+    for name in (".ignore", ".gitignore"):
+        try:
+            text = (root / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if line and not line.startswith(("#", "!")):
+                pats.append(line.rstrip("/"))
+    return pats
+
+
+def _is_ignored(rel: str, patterns) -> bool:
+    if not patterns:
+        return False
+    parts = rel.split("/")
+    for p in patterns:
+        if fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(parts[-1], p):
+            return True
+        if "/" not in p and any(fnmatch.fnmatch(part, p) for part in parts):
+            return True
+    return False
+
+
+def project_skill_containers(cwds) -> list:
+    """Project-level skill trees for the working directories seen in the logs."""
+    out = []
+    for cwd in list(dict.fromkeys(c for c in cwds if c))[:_MAX_PROJECT_CWDS]:
+        for rel in _PROJECT_CONTAINERS:
+            # A repo path may contain glob metacharacters ([, *, ?); escape the cwd
+            # half so such a repo still resolves instead of silently matching nothing.
+            out.append(("project", os.path.join(glob.escape(cwd), rel)))
+    return out
+
+
+def installed_skills(project_cwds=(), containers=None) -> dict:
+    """name -> {name, path, source, cost, disabled} for every installed skill.
+
+    `cost` is what this skill's metadata costs the system prompt every turn:
+    len(name) + len(description), whitespace collapsed. `containers` is a
+    [(source, path-or-glob)] list; tests pass a fixture instead of the real trees.
+    """
+    home = Path.home()
+    pairs = (
+        list(_SKILL_CONTAINERS) + project_skill_containers(project_cwds)
+        if containers is None
+        else list(containers)
+    )
+    found = {}
+    for source, pattern in pairs:
+        base = pattern if os.path.isabs(pattern) else str(home / pattern)
+        for container in sorted(glob.glob(base)):
+            root = Path(container)
+            if not root.is_dir():
+                continue
+            patterns = _ignore_patterns(root)
+            for skill_md in sorted(root.glob("*/SKILL.md")):
+                rel = skill_md.parent.name
+                if _is_ignored(rel, patterns):
+                    continue
+                fm = _skill_frontmatter(skill_md)
+                name = str(fm.get("name") or rel).strip() or rel
+                desc = " ".join(str(fm.get("description") or "").split())
+                cost = len(name) + len(desc)
+                prev = found.get(name)
+                if prev is not None and prev["cost"] >= cost:
+                    continue  # same skill installed twice: keep the pricier copy
+                found[name] = {
+                    "name": name,
+                    "path": _short_path(skill_md, home),
+                    "source": source,
+                    "cost": cost,
+                    "disabled": str(fm.get("disable-model-invocation", "")).strip().lower() == "true",
+                }
+    return found
+
+
+def _short_path(path: Path, home: Path) -> str:
+    """Path with the home directory abbreviated to '~' for display (prefix only:
+    a sibling like /Users/me2 must not become '~2')."""
+    text, prefix = str(path), str(home) + os.sep
+    return "~" + text[len(str(home)):] if text.startswith(prefix) else text
+
+
+def _session_cwd(agent: str, head_lines) -> str:
+    """The working directory a session file records, or "" — for project skill roots."""
+    for line in head_lines:
+        if not line.strip() or len(line) > 2000:
+            continue  # a system-prompt record can be hundreds of KB; never parse it
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue  # a valid-JSON scalar/array line must not abort the whole scan
+        cwd = ""
+        if agent == "codex":
+            if rec.get("type") == "session_meta":
+                cwd = (rec.get("payload") or {}).get("cwd") or ""
+        else:
+            cwd = rec.get("cwd") or ""  # pi: the session record; claude: every record
+        if isinstance(cwd, str) and cwd.strip():
+            return cwd.strip().rstrip("/")
+    return ""
+
 
 def _entry_ts(value):
     """Epoch seconds for a session record's timestamp, or None when unreadable."""
@@ -875,17 +1053,20 @@ def _skill_record(agent, rec):
     return role, "", _skill_tool_names(blocks)
 
 
-def scan_skill_usage(days: int = 30, roots=None, now=None) -> dict:
-    """Per-skill load counts over the last `days` days, from local session files.
+def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> dict:
+    """Per-skill load counts over the last `days` days, joined to the inventory.
 
     `roots` is a [(agent, path)] list (tests pass a fixture dir); paths may be
     absolute or relative to $HOME. A session counts once per skill no matter how
-    many times the skill appears inside it.
+    many times the skill appears inside it. Every installed skill is reported
+    even with no activity — that zero is the pruning signal — so `containers`
+    (also fixture-able) supplies the inventory; [] turns it off.
     """
     now = time.time() if now is None else now
     cutoff = now - days * 86400
     home = Path.home()
     stats = {}  # name -> counters
+    cwds = []  # session working dirs, for the project-level skill trees
     sessions_in_window = 0
     for agent, rel in _SKILL_SOURCES if roots is None else roots:
         root = Path(rel) if os.path.isabs(rel) else home / rel
@@ -899,6 +1080,10 @@ def scan_skill_usage(days: int = 30, roots=None, now=None) -> dict:
             except OSError:
                 continue
             sessions_in_window += 1
+            lines = raw.split(b"\n")
+            cwd = _session_cwd(agent, lines[:40])
+            if cwd:
+                cwds.append(cwd)
             if b"SKILL.md" not in raw and b"/skill:" not in raw:
                 continue
 
@@ -911,12 +1096,14 @@ def scan_skill_usage(days: int = 30, roots=None, now=None) -> dict:
                 if ts and ts > row["last"]:
                     row["last"] = ts
 
-            for line in raw.split(b"\n"):
+            for line in lines:
                 if b"SKILL.md" not in line and b"/skill:" not in line:
                     continue
                 try:
                     rec = json.loads(line)
                 except ValueError:
+                    continue
+                if not isinstance(rec, dict):
                     continue
                 parsed = _skill_record(agent, rec)
                 if parsed is None:
@@ -934,8 +1121,8 @@ def scan_skill_usage(days: int = 30, roots=None, now=None) -> dict:
                 for m in _RE_SKILL_LOAD.finditer(text):
                     touch(m.group(1), "loads", ts)
 
-    rows = [
-        {
+    rows = {
+        name: {
             "name": name,
             "sessions": len(row["sessions"]),
             "loads": row["loads"],
@@ -944,9 +1131,39 @@ def scan_skill_usage(days: int = 30, roots=None, now=None) -> dict:
             "lastUsed": _iso(row["last"]),
         }
         for name, row in stats.items()
-    ]
-    rows.sort(key=lambda r: (-r["sessions"], -r["loads"], -r["commands"], r["name"]))
-    return {"days": days, "sessionsScanned": sessions_in_window, "total": len(rows), "skills": rows}
+    }
+    merged = []
+    for name, info in installed_skills(cwds, containers=containers).items():
+        row = rows.pop(name, None) or {
+            "name": name,
+            "sessions": 0,
+            "loads": 0,
+            "commands": 0,
+            "reads": 0,
+            "lastUsed": "",
+        }
+        row.update(
+            {"installed": True, "cost": info["cost"], "disabled": info["disabled"],
+             "source": info["source"], "path": info["path"]}
+        )
+        merged.append(row)
+    for row in rows.values():  # used, but not installed here (removed, or a subagent's own)
+        row.update({"installed": False, "cost": 0, "disabled": False, "source": "", "path": ""})
+        merged.append(row)
+    # Usage first, then cost: the never-used tail is ordered by what it costs the
+    # system prompt every turn, i.e. by what deleting it would buy back.
+    merged.sort(key=lambda r: (-r["sessions"], -r["cost"], r["name"]))
+    unused = [r for r in merged if r["installed"] and not r["sessions"]]
+    return {
+        "days": days,
+        "sessionsScanned": sessions_in_window,
+        "total": len(merged),
+        "installed": sum(1 for r in merged if r["installed"]),
+        "unused": len(unused),
+        "promptCost": sum(r["cost"] for r in merged if r["installed"] and not r["disabled"]),
+        "unusedCost": sum(r["cost"] for r in unused if not r["disabled"]),
+        "skills": merged,
+    }
 
 
 def skills(days: int = 30) -> dict:

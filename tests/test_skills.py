@@ -54,10 +54,21 @@ class SkillScanTest(unittest.TestCase):
         os.utime(path, (stamp, stamp))
         return path
 
-    def _scan(self, days: int = 30, roots=None) -> dict:
+    def _scan(self, days: int = 30, roots=None, containers=None) -> dict:
+        # containers=[] by default: these tests are about the log side, so the real
+        # installed-skill trees must never leak into the expected counts.
         return server.scan_skill_usage(
-            days, roots=roots if roots is not None else [("pi", self.tmp)], now=NOW
+            days,
+            roots=roots if roots is not None else [("pi", self.tmp)],
+            now=NOW,
+            containers=[] if containers is None else containers,
         )
+
+    def _skill(self, rel: str, frontmatter: str) -> Path:
+        path = Path(self.tmp) / rel / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\n{frontmatter}\n---\n\nbody\n", encoding="utf-8")
+        return path
 
     def _row(self, data: dict, name: str) -> dict:
         for row in data["skills"]:
@@ -227,6 +238,176 @@ class SkillScanTest(unittest.TestCase):
         self.assertEqual(row["lastUsed"], iso(NOW - 1 * DAY).replace(".000Z", "Z"))
 
 
+class SkillInventoryTest(unittest.TestCase):
+    """The panel's denominator: installed skills the logs never mention.
+
+    A log-only scan reports what was USED, so a skill nobody loaded is absent
+    rather than zero — and those are the ones worth pruning. These tests pin the
+    left join, the frontmatter cost, and the two reasons a skill is skipped or
+    marked: a root's .ignore, and disable-model-invocation: true.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        server._SKILLS_CACHE.clear()
+        self.skills_dir = Path(self.tmp) / "skills"
+        self.skills_dir.mkdir()
+        self.containers = [("agents", str(self.skills_dir))]
+
+    def _skill(self, name: str, description: str = "does a thing", extra: str = "") -> Path:
+        path = self.skills_dir / name / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f'---\nname: {name}\ndescription: "{description}"\n{extra}---\n\nbody\n', encoding="utf-8"
+        )
+        return path
+
+    def _session(self, records: list[dict]) -> Path:
+        path = Path(self.tmp) / "s.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        os.utime(path, (NOW - DAY, NOW - DAY))
+        return path
+
+    def _scan(self, containers=None) -> dict:
+        return server.scan_skill_usage(
+            30, roots=[], now=NOW, containers=self.containers if containers is None else containers
+        )
+
+    def test_never_used_skill_is_reported_as_zero_not_missing(self) -> None:
+        self._skill("unused-skill", "unused description")
+        row = self._scan()["skills"][0]
+        self.assertEqual((row["name"], row["sessions"], row["lastUsed"]), ("unused-skill", 0, ""))
+        self.assertTrue(row["installed"])
+
+    def test_cost_is_name_plus_description(self) -> None:
+        self._skill("docx", "open and edit documents")
+        self.assertEqual(self._scan()["skills"][0]["cost"], len("docx") + len("open and edit documents"))
+
+    def test_folded_and_escaped_frontmatter_is_measured_correctly(self) -> None:
+        """Folded scalars and escaped quotes are common; both change the cost."""
+        path = self.skills_dir / "twg" / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            '---\nname: twg\ndescription: >-\n  Use when the user says "TWG" and\n  needs company context.\n---\n',
+            encoding="utf-8",
+        )
+        desc = 'Use when the user says "TWG" and needs company context.'
+        self.assertEqual(self._scan()["skills"][0]["cost"], len("twg") + len(desc))
+
+    def test_disable_model_invocation_is_flagged_not_dropped(self) -> None:
+        self._skill("manual-only", "only ever run by hand", "disable-model-invocation: true\n")
+        data = self._scan()
+        row = data["skills"][0]
+        self.assertTrue(row["disabled"])
+        # it costs the prompt nothing, so it must not inflate either total
+        self.assertEqual((data["promptCost"], data["unusedCost"]), (0, 0))
+
+    def test_root_ignore_file_is_respected(self) -> None:
+        """~/.agents/skills/.ignore carries '*-workspace/': eval snapshots must not count."""
+        self._skill("real-skill")
+        self._skill("skill-gate-workspace")
+        (self.skills_dir / ".ignore").write_text("# comment\n*-workspace/\n", encoding="utf-8")
+        names = [r["name"] for r in self._scan()["skills"]]
+        self.assertEqual(names, ["real-skill"])
+
+    def test_usage_joins_onto_the_inventory_row(self) -> None:
+        self._skill("grilling", "press the user on a plan")
+        self._session([{"type": "message", "timestamp": FRESH,
+                        "message": {"role": "user", "content": "/skill:grilling"}}])
+        row = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"][0]
+        self.assertEqual(
+            (row["sessions"], row["commands"], row["cost"]),
+            (1, 1, len("grilling") + len("press the user on a plan")),
+        )
+
+    def test_log_only_skill_is_kept_and_marked_uninstalled(self) -> None:
+        self._session([{"type": "message", "timestamp": FRESH,
+                        "message": {"role": "user", "content": "/skill:deleted-skill"}}])
+        row = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"][0]
+        self.assertEqual((row["name"], row["installed"], row["cost"]), ("deleted-skill", False, 0))
+
+    def test_unused_rows_sink_and_are_ordered_by_cost(self) -> None:
+        """Usage first, then cost: the pruning list starts with the priciest dead weight."""
+        self._skill("cheap", "x")
+        self._skill("expensive", "a much longer description here")
+        self._session([{"type": "message", "timestamp": FRESH,
+                        "message": {"role": "user", "content": "/skill:cheap"}}])
+        names = [r["name"] for r in
+                 server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"]]
+        self.assertEqual(names, ["cheap", "expensive"])
+
+    def test_summary_counts_only_skills_that_cost_the_prompt(self) -> None:
+        self._skill("used", "a" * 10)
+        self._skill("dead", "b" * 20)
+        self._skill("dead-but-off", "c" * 30, "disable-model-invocation: true\n")
+        self._session([{"type": "message", "timestamp": FRESH,
+                        "message": {"role": "user", "content": "/skill:used"}}])
+        data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
+        self.assertEqual((data["installed"], data["unused"]), (3, 2))
+        self.assertEqual(data["promptCost"], (4 + 10) + (4 + 20))
+        self.assertEqual(data["unusedCost"], 4 + 20)
+
+    def test_non_dict_json_lines_do_not_abort_the_scan(self) -> None:
+        """A stray `null`/`42`/array line in a session file must not 500 the endpoint."""
+        path = Path(self.tmp) / "s.jsonl"
+        path.write_text(
+            "null\n42\n[1, 2]\n"
+            + json.dumps({"type": "message", "timestamp": FRESH,
+                          "message": {"role": "user", "content": "/skill:survivor"}}) + "\n",
+            encoding="utf-8",
+        )
+        os.utime(path, (NOW - DAY, NOW - DAY))
+        self.assertEqual(
+            server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=[])["total"], 1
+        )
+
+    def test_home_is_abbreviated_only_as_a_prefix(self) -> None:
+        home = Path("/Users/me")
+        self.assertEqual(server._short_path(home / ".agents/skills/x/SKILL.md", home), "~/.agents/skills/x/SKILL.md")
+        self.assertEqual(server._short_path(Path("/Users/me2/x/SKILL.md"), home), "/Users/me2/x/SKILL.md")
+
+    def test_project_containers_come_from_session_working_dirs(self) -> None:
+        pairs = server.project_skill_containers(["/repo/a", "/repo/a", "/repo/b"])
+        self.assertEqual(
+            pairs,
+            [("project", "/repo/a/.pi/skills"), ("project", "/repo/a/.agents/skills"),
+             ("project", "/repo/b/.pi/skills"), ("project", "/repo/b/.agents/skills")],
+        )
+
+    def test_session_cwd_is_read_from_each_harness_shape(self) -> None:
+        self.assertEqual(
+            server._session_cwd("pi", [b'{"type": "session", "cwd": "/repo/pi"}']), "/repo/pi"
+        )
+        self.assertEqual(
+            server._session_cwd("claude", [b'{"type": "user", "cwd": "/repo/claude/"}']), "/repo/claude"
+        )
+        self.assertEqual(
+            server._session_cwd(
+                "codex",
+                [b'{"type": "session_meta", "payload": {"cwd": "/repo/codex"}}'],
+            ),
+            "/repo/codex",
+        )
+        self.assertEqual(server._session_cwd("pi", [b"not json"]), "")
+
+    def test_project_skills_of_a_session_cwd_are_inventoried(self) -> None:
+        repo = Path(self.tmp) / "repo"
+        (repo / ".agents" / "skills" / "local-skill").mkdir(parents=True)
+        (repo / ".agents" / "skills" / "local-skill" / "SKILL.md").write_text(
+            "---\nname: local-skill\ndescription: repo-local\n---\n", encoding="utf-8"
+        )
+        self._session([{"type": "session", "cwd": str(repo), "timestamp": FRESH},
+                       {"type": "message", "timestamp": FRESH,
+                        "message": {"role": "user", "content": "/skill:local-skill"}}])
+        data = server.scan_skill_usage(
+            30, roots=[("pi", self.tmp)], now=NOW,
+            containers=server.project_skill_containers([str(repo)]),
+        )
+        row = next(r for r in data["skills"] if r["name"] == "local-skill")
+        self.assertEqual((row["installed"], row["source"], row["sessions"]), (True, "project", 1))
+
+
 class SkillCacheTest(unittest.TestCase):
     def setUp(self) -> None:
         server._SKILLS_CACHE.clear()
@@ -284,7 +465,13 @@ class SkillWiringTest(unittest.TestCase):
 
     def test_panel_has_an_empty_state(self) -> None:
         self.assertIn('id="skillsList"', self.html)
-        self.assertIn("no skill loaded in the last 30 days", self.html)
+        self.assertIn("no skill installed or loaded in the last 30 days", self.html)
+
+    def test_panel_shows_the_pruning_summary(self) -> None:
+        """The panel must state what the unused metadata costs, and mark model-off rows."""
+        self.assertIn('id="skillsSummary"', self.html)
+        self.assertIn("Never-used skills cost", self.html)
+        self.assertIn("model-off", self.html)
 
 
 if __name__ == "__main__":

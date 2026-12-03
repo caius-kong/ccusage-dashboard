@@ -101,6 +101,9 @@
   .bgtrack>div{height:100%;border-radius:5px;transition:width .4s}
   .bg-ok{background:var(--green)} .bg-warn{background:var(--yellow)} .bg-danger{background:var(--red)}
   #trendChart{width:100%;height:220px}
+  /* Skills: the inventory join makes the never-used tail the pruning list. */
+  #skillsSummary{color:var(--muted);font-size:12px;margin:-6px 0 10px}
+  .row.idle .name{opacity:.62}
 </style>
 </head>
 <body>
@@ -158,6 +161,7 @@
   <h2>Skills <span class="pill" id="skillsRange">30 days</span>
     <span class="tot" id="skillsSum" style="margin-left:8px"></span>
   </h2>
+  <div id="skillsSummary"></div>
   <div id="skillsList"><div class="empty">loading…</div></div>
 </div>
 
@@ -415,9 +419,9 @@ function renderSessions(data){
   }).join("");
 }
 
-// Skill frequency over the last 30 days. The server reads the agents' own
-// session stores for this (ccusage reports no skill data); every number here is
-// a session or call count, never a cost.
+// Skill frequency over the last 30 days, joined to the installed inventory. The
+// server reads the agents' own session stores (ccusage reports no skill data) and
+// each SKILL.md's frontmatter; the char counts are prompt metadata, never money.
 async function fetchSkills(){
   const d=await(await fetch("/api/skills?days=30")).json();
   if(d.error)throw new Error(d.error);
@@ -426,19 +430,33 @@ async function fetchSkills(){
 
 function renderSkills(d){
   const list=d.skills||[];
-  $("skillsSum").textContent=`${d.total||0} skills`;
+  const off=list.filter(s=>s.disabled).length;
+  $("skillsSum").textContent=`${d.unused||0} of ${d.installed||0} unused`;
   $("skillsRange").textContent=`${d.sessionsScanned||0} sessions scanned`;
-  if(!list.length){$("skillsList").innerHTML='<div class="empty">no skill loaded in the last 30 days</div>';return;}
+  // The pruning line: what the never-used metadata costs the prompt every turn.
+  $("skillsSummary").textContent=list.length
+    ? `Never-used skills cost ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`+(off?` · ${off} model-off (cost 0)`:``)
+    : "";
+  if(!list.length){$("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';return;}
   const max=Math.max(...list.map(s=>s.sessions||0),1);
   $("skillsList").innerHTML=list.map(s=>{
     const pct=((s.sessions||0)/max)*100;
+    const used=(s.loads||0)+(s.reads||0)+(s.commands||0)+(s.sessions||0)>0;
+    const tag=s.disabled
+      ? `<span class="pill" title="disable-model-invocation: true — kept out of the system prompt, so it costs 0 chars">model-off</span>`
+      : (s.installed?`<span class="pill" title="${escAttr(s.path)}">${esc(s.source)}</span>`
+                   : `<span class="pill" title="seen in the session logs, not installed here (removed, or a subagent's own)">not installed</span>`);
     const aux=[
-      `<span title="harness-injected skill blocks">${s.loads} loads</span>`,
-      `<span title="SKILL.md opened by the model">${s.reads} reads</span>`,
-      `<span title="/skill:Name typed by you">${s.commands} /skill:</span>`,
-      s.lastUsed?`<span title="last used ${escAttr(s.lastUsed)}">last ${esc(fmtWhen(s.lastUsed))}</span>`:"",
+      s.disabled
+        ? `<span title="metadata chars — not injected into the system prompt, so the prompt cost is 0">${fmtTok(s.cost)} chars raw</span>`
+        : `<span title="system-prompt cost: name + description">${fmtTok(s.cost)} chars</span>`,
+      used?`<span title="harness-injected skill blocks">${s.loads} loads</span>`:"",
+      used?`<span title="SKILL.md opened by the model">${s.reads} reads</span>`:"",
+      used?`<span title="/skill:Name typed by you">${s.commands} /skill:</span>`:"",
+      s.lastUsed?`<span title="last used ${escAttr(s.lastUsed)}">last ${esc(fmtWhen(s.lastUsed))}</span>`:`<span>never used</span>`,
     ].filter(Boolean).join('<span class="sep">·</span>');
-    return `<div class="row"><div class="row-top"><span class="name">${esc(s.name)}</span><span class="cost">${s.sessions} session${s.sessions===1?"":"s"}</span></div>
+    const right=s.sessions?`${s.sessions} session${s.sessions===1?"":"s"}`:"unused";
+    return `<div class="row${used?"":" idle"}"><div class="row-top"><span class="name">${esc(s.name)} ${tag}</span><span class="cost">${right}</span></div>
       <div class="toks">${aux}</div>
       <div class="bar"><div style="width:${Math.max(pct,1.2)}%"></div></div></div>`;
   }).join("");
