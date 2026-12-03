@@ -149,11 +149,18 @@ npx ccusage --version    # reinstalls ccusage with its native package
 
 ## Local development
 
+Port **8799 is the published copy**: `npx @caius_kong/ccusage-dashboard` installs the package
+under `~/.npm/_npx/…` and serves *that* `lib/`, so editing this repo changes nothing on
+`http://127.0.0.1:8799` until a new version is released and redeployed. Work on a different
+port, which serves the files in this checkout:
+
 ```bash
-python3 lib/server.py --budget 300    # run server directly from the repo
-# or
-node bin/ccusage-ui.js                # same as the npx experience
+python3 lib/server.py --port 8899   # repo server + repo lib/index.html
+node bin/ccusage-ui.js --port 8899  # same, through the launcher
 ```
+
+Order of proof: run the tests (`python3 -m unittest discover -s tests`), accept the change on
+the dev port, then release (Actions → Publish to npm), then redeploy and accept on 8799.
 
 ## Releasing a new version
 

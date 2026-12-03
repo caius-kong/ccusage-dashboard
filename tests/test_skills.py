@@ -353,6 +353,9 @@ class SkillInventoryTest(unittest.TestCase):
         path = Path(self.tmp) / "s.jsonl"
         path.write_text(
             "null\n42\n[1, 2]\n"
+            # a bare JSON string that DOES carry the marker: only the guard in the
+            # record loop (not the byte pre-filter) can keep this from raising
+            '"try /skill:ghost"\n'
             + json.dumps({"type": "message", "timestamp": FRESH,
                           "message": {"role": "user", "content": "/skill:survivor"}}) + "\n",
             encoding="utf-8",
