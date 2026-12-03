@@ -471,9 +471,12 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn("no skill installed or loaded in the last 30 days", self.html)
 
     def test_panel_shows_the_pruning_summary(self) -> None:
-        """The panel must state what the unused metadata costs, and mark model-off rows."""
+        """The block must say what it is (30-day call statistics) and how many are zero."""
         self.assertIn('id="skillsSummary"', self.html)
-        self.assertIn("Never-used skills cost", self.html)
+        self.assertIn("Last 30 days skill call statistics", self.html)
+        self.assertIn("never called", self.html)
+        self.assertIn('id="skillsSum"', self.html)
+        self.assertIn("with 0 calls", self.html)
         self.assertIn("model-off", self.html)
 
 

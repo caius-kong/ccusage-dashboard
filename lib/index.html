@@ -158,7 +158,7 @@
 </div>
 
 <div class="panel" id="skillsPanel">
-  <h2>Skills <span class="pill" id="skillsRange">30 days</span>
+  <h2>Skills <span class="pill" id="skillsRange">last 30 days</span>
     <span class="tot" id="skillsSum" style="margin-left:8px"></span>
   </h2>
   <div id="skillsSummary"></div>
@@ -430,12 +430,17 @@ async function fetchSkills(){
 
 function renderSkills(d){
   const list=d.skills||[];
-  const off=list.filter(s=>s.disabled).length;
-  $("skillsSum").textContent=`${d.unused||0} of ${d.installed||0} unused`;
-  $("skillsRange").textContent=`${d.sessionsScanned||0} sessions scanned`;
-  // The pruning line: what the never-used metadata costs the prompt every turn.
+  const installed=d.installed||0, unused=d.unused||0;
+  $("skillsSum").textContent=`${unused} with 0 calls`;
+  // The cost totals stay in the tooltip: they are the pruning signal, but the
+  // block's headline should read as call statistics, not as a cost report.
+  $("skillsSum").title=`never-called skills: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
+  $("skillsRange").title=`${d.sessionsScanned||0} session files scanned in the window`;
+  $("skillsRange").textContent="last 30 days";
+  // Plain statement of what this block is: call counts over the window, and how
+  // many installed skills were called zero times.
   $("skillsSummary").textContent=list.length
-    ? `Never-used skills cost ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`+(off?` · ${off} model-off (cost 0)`:``)
+    ? `Last 30 days skill call statistics — ${installed} installed, ${unused} never called.`
     : "";
   if(!list.length){$("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';return;}
   const max=Math.max(...list.map(s=>s.sessions||0),1);

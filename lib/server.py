@@ -797,6 +797,13 @@ _RE_SKILL_FILE = re.compile(r"([A-Za-z0-9._-]+)/SKILL\.md$")
 # Cached by window: the scan reads every session file in the window (hundreds of
 # MB here), so it follows the slow cadence and is serialised — a second caller
 # waits for the first scan and then hits the cache instead of rescanning.
+#
+# Why 600s and not the 60s default view: one scan measured on this machine is
+# ~2.9s wall / ~2.1s CPU / ~108MB peak RSS against ~600MB of session logs. At
+# 600s that is ~0.35% of one core; at 60s it would be ~3.5% plus a 108MB spike
+# every minute, for a number that changes at most a few times a day. Recomputing
+# per page load is worse still (a reload would pay the full scan), and 24h would
+# hide a skill you just used. So: cached per 10-minute window, warmed at boot.
 _SKILLS_CACHE = {}  # days -> (expires_at, payload)
 _skills_lock = threading.Lock()
 
