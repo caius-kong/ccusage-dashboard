@@ -57,19 +57,9 @@
   .empty{color:var(--muted);padding:18px 0;text-align:center}
   .err{color:var(--red)}
   .pill{background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:1px 8px;font-size:11px;color:var(--muted);margin-left:6px}
-  /* "?" marker: the window and what is being counted must be reachable without
-     spending a line of the panel on it. The text is a CSS tooltip rather than a
-     native `title`, which browsers hold back for about a second. */
-  .q{position:relative;display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;
-     margin-left:5px;border:1px solid var(--border);border-radius:50%;font-size:10px;font-weight:600;
-     color:var(--muted);cursor:help;vertical-align:1px}
-  .q::after{content:attr(data-tip);position:absolute;left:-6px;top:calc(100% + 7px);
-     width:min(330px,calc(100vw - 110px));
-     padding:9px 11px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;
-     box-shadow:0 8px 24px rgba(1,4,9,.55);color:var(--text);font-size:11.5px;font-weight:400;
-     line-height:1.5;text-align:left;white-space:normal;visibility:hidden;opacity:0;
-     transition:opacity .06s;pointer-events:none;z-index:30}
-  .q:hover::after,.q:focus::after{visibility:visible;opacity:1}
+  /* The window and the data source are stated, not hovered: a call count
+     without its range is unreadable. */
+  #skillsSummary{color:var(--muted);font-size:12px;margin:-6px 0 10px}
   .upd-btn{background:transparent;border:1px solid var(--border);border-radius:999px;padding:2px 11px;font-size:11px;color:var(--muted);cursor:pointer;font-family:inherit;transition:border-color .15s,color .15s}
   .upd-btn:hover{border-color:var(--accent);color:var(--text)}
   .upd-btn:disabled{opacity:.55;cursor:default}
@@ -169,13 +159,10 @@
 </div>
 
 <div class="panel" id="skillsPanel">
-  <h2><span>Skills <span class="q" id="skillsHelp" tabindex="0"
-                              data-tip="Last 30 days skill call statistics"
-                              aria-describedby="skillsHelpText">?</span>
-    <span id="skillsHelpText" hidden>Last 30 days skill call statistics</span></span>
-    <span class="pill" id="skillsRange"></span>
+  <h2>Skills <span class="pill" id="skillsRange"></span>
     <span class="tot" id="skillsSum" style="margin-left:8px"></span>
   </h2>
+  <div id="skillsSummary"></div>
   <div id="skillsList"><div class="empty">loading…</div></div>
 </div>
 
@@ -449,19 +436,13 @@ function renderSkills(d){
   // The cost totals stay in the tooltip: they are the pruning signal, but the
   // block's headline should read as call statistics, not as a cost report.
   $("skillsSum").title=`never-called skills: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
-  // Same shape as the sessions block: the pill counts what the list shows, and
-  // the window plus what is counted live in the "?" tooltip beside the title.
+  // Same shape as the sessions block: the pill counts what the list shows.
   $("skillsRange").textContent=`${list.length} skills`;
   $("skillsRange").title=`${installed} installed, ${list.length} seen in the logs`;
-  // The window is not optional: a call count without its range is unreadable.
-  // Written to data-tip (the instant CSS tooltip) and to the hidden node the
-  // marker is described by; no `title`, so no slow native tooltip on top.
-  const help=`Last 30 days skill call statistics — how many times each skill's `
-    +`instructions were loaded. ${installed} installed, ${list.length} seen in the logs, `
-    +`${unused} with 0 calls. Refreshed ${fmtEvery(SKILLS_MS)} from `
-    +`${d.sessionsScanned||0} session files.`;
-  $("skillsHelp").dataset.tip=help;
-  $("skillsHelpText").textContent=help;
+  // What the block is, over which window, from what it is counted. Stated in
+  // the panel, above the empty-state return, so it is always on screen.
+  $("skillsSummary").textContent=`Last 30 days skill call statistics, data from `
+    +`${d.sessionsScanned||0} session files (refreshed ${fmtEvery(SKILLS_MS)}).`;
   if(!list.length){$("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';return;}
   const max=Math.max(...list.map(s=>s.calls||0),1);
   $("skillsList").innerHTML=list.map(s=>{

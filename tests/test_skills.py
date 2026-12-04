@@ -564,21 +564,15 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn("with 0 calls", self.html)
         self.assertIn("model-off", self.html)
 
-    def test_panel_states_its_window_and_that_it_counts_calls(self) -> None:
-        """A call count without its range is unreadable, so the window is always
-        reachable — a "?" marker on the title, not only the row tooltips."""
-        self.assertIn('id="skillsHelp"', self.html)
-        self.assertIn('data-tip="Last 30 days skill call statistics"', self.html)
-        self.assertIn("instructions were loaded", self.html)
-        self.assertIn("Refreshed ${fmtEvery(SKILLS_MS)}", self.html)
-
-    def test_help_text_shows_instantly_not_as_a_native_tooltip(self) -> None:
-        """A native `title` is held back ~1s by the browser; the marker must not use one."""
-        self.assertIn(".q::after{content:attr(data-tip)", self.html)
-        self.assertIn(".q:hover::after,.q:focus::after{visibility:visible;opacity:1}", self.html)
-        self.assertIn('$("skillsHelp").dataset.tip=help', self.html)
-        self.assertNotIn('$("skillsHelp").title', self.html)
-        self.assertNotIn('title="Last 30 days', self.html)
+    def test_panel_states_its_window_and_data_source(self) -> None:
+        """A call count without its range is unreadable, so the panel says it in
+        plain text — not in a tooltip — and names what it was counted from."""
+        self.assertIn('id="skillsSummary"', self.html)
+        self.assertIn("Last 30 days skill call statistics, data from ", self.html)
+        self.assertIn("${d.sessionsScanned||0} session files", self.html)
+        # it must be written before the empty-state return, so 0 rows still explain
+        summary = self.html.index('$("skillsSummary").textContent')
+        self.assertLess(summary, self.html.index("no skill installed or loaded"))
 
     def test_each_block_states_its_own_refresh_cadence(self) -> None:
         """One "auto-refresh 60s" hint would misrepresent the hourly skills scan."""
