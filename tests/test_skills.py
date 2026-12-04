@@ -678,6 +678,7 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn('id="skillsRange"', self.html)
         self.assertIn("`${rows.length} of ${all.length} skills`", self.html)
         self.assertIn('id="skillsSum"', self.html)
+        self.assertIn('$("skillsSum").dataset.tip=', self.html)
         self.assertIn("`${(meta.installed||0)-(meta.called||0)} with 0 calls`", self.html)
         self.assertIn("model-off", self.html)
 
@@ -712,7 +713,13 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn("`${rows.length} of ${all.length} skills`", self.html)
         self.assertIn('aria-pressed="${key===skillsFilter}"', self.html)
         # the chip explains where its number comes from (pi 98, not the 91 personal dirs)
-        self.assertIn("${from?` (${from})`:\"\"}", self.html)
+        self.assertIn("data-tip=\"${escAttr(tip)}\"", self.html)
+        self.assertIn(".tip::after{content:attr(data-tip)", self.html)
+        # hidden tooltips must not take layout, or they add a scrollbar
+        self.assertIn("display:none;pointer-events:none;z-index:30", self.html)
+        self.assertIn('class="tot tip tip-right"', self.html)
+        self.assertIn("@media (max-width:660px)", self.html)
+        self.assertIn('data-tip="${escAttr(where)}"', self.html)
         self.assertIn("Object.entries((per[k]||{}).roots||{})", self.html)
         # the tooltip points at the copy this harness reads, not another's
         self.assertIn("const mine=(s.copies||{})[skillsFilter]||{source:s.source, path:s.path};", self.html)

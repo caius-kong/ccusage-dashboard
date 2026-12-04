@@ -67,6 +67,23 @@
   .chip:hover{border-color:var(--accent);color:var(--text)}
   .chip.on{border-color:var(--accent);color:var(--text);background:var(--panel-2)}
   .chip:disabled{opacity:.5;cursor:default;border-color:var(--border);color:var(--muted)}
+  /* Hover detail appears on the first frame: a native `title` waits ~1s. */
+  .tip{position:relative}
+  .tip::after{content:attr(data-tip);position:absolute;left:0;top:calc(100% + 6px);
+     width:min(360px,calc(100vw - 60px));padding:8px 10px;background:var(--panel-2);
+     border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(1,4,9,.55);
+     color:var(--text);font-size:11.5px;font-weight:400;line-height:1.5;text-align:left;
+     white-space:normal;display:none;pointer-events:none;z-index:30}
+  .tip:hover::after,.tip:focus-visible::after{display:block}
+  /* The cost total sits at the right edge: its tooltip opens leftwards, or the
+     page grows a horizontal scrollbar. */
+  .tip-right::after{left:auto;right:0}
+  /* Narrow windows cannot anchor a 360px panel to a chip that sits mid-screen, so
+     the detail becomes a fixed banner instead of pushing the page sideways. */
+  @media (max-width:660px){
+    .tip::after{position:fixed;left:12px;right:12px;width:auto;top:auto;bottom:12px}
+    .tip-right::after{left:12px;right:12px}
+  }
   .upd-btn{background:transparent;border:1px solid var(--border);border-radius:999px;padding:2px 11px;font-size:11px;color:var(--muted);cursor:pointer;font-family:inherit;transition:border-color .15s,color .15s}
   .upd-btn:hover{border-color:var(--accent);color:var(--text)}
   .upd-btn:disabled{opacity:.55;cursor:default}
@@ -167,7 +184,7 @@
 
 <div class="panel" id="skillsPanel">
   <h2>Skills <span class="pill" id="skillsRange"></span>
-    <span class="tot" id="skillsSum" style="margin-left:8px"></span>
+    <span class="tot tip tip-right" id="skillsSum" style="margin-left:8px"></span>
   </h2>
   <div id="skillsSummary"></div>
   <div class="chips" id="skillsChips"></div>
@@ -463,9 +480,10 @@ function renderSkillChips(){
     const meta=per[key]||{};
     const on=key===skillsFilter?" on":"";
     const from=roots(key);
-    const tip=` title="${installed(key)} installed for ${escAttr(key)}${from?` (${from})`:""}, `
-      +`${meta.called||0} called, ${meta.calls||0} calls"`;
-    return `<button class="chip${on}" data-skill-tab="${key}" aria-pressed="${key===skillsFilter}"${tip}>`
+    const tip=`${installed(key)} installed for ${key}${from?` (${from})`:""}, `
+      +`${meta.called||0} called, ${meta.calls||0} calls`;
+    return `<button class="chip tip${on}" data-skill-tab="${key}" aria-pressed="${key===skillsFilter}" `
+      +`data-tip="${escAttr(tip)}">`
       +`${esc(label)} · ${installed(key)} skills</button>`;
   }).join("");
   $("skillsChips").querySelectorAll("[data-skill-tab]").forEach(b=>{
@@ -518,7 +536,7 @@ function renderSkillRows(){
         :`<span>never called${s.calls?" by "+esc(skillsFilter):""}</span>`,
     ].filter(Boolean).join('<span class="sep">·</span>');
     const right=s.n?`${s.n} call${s.n===1?"":"s"}`:"0 calls";
-    return `<div class="row${s.n?"":" idle"}"><div class="row-top"><span class="name" title="${escAttr(where)}">${esc(s.name)} ${tags}</span><span class="cost">${right}</span></div>
+    return `<div class="row${s.n?"":" idle"}"><div class="row-top"><span class="name tip" data-tip="${escAttr(where)}">${esc(s.name)} ${tags}</span><span class="cost">${right}</span></div>
       <div class="toks">${aux}</div>
       <div class="bar"><div style="width:${Math.max(pct,1.2)}%"></div></div></div>`;
   }).join("");
@@ -530,7 +548,7 @@ function renderSkills(d){
   // block's headline should read as call statistics, not as a cost report.
   // Global scope on purpose: the tab's number is per harness, but the cost of the
   // skills nobody calls is one number, so the label says so.
-  $("skillsSum").title=`skills no harness called: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
+  $("skillsSum").dataset.tip=`skills no harness called: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
   // What the block is, over which window, from what it is counted. Stated in
   // the panel, above the empty-state return, so it is always on screen.
   const per=d.perHarness||{};
