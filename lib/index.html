@@ -60,6 +60,13 @@
   /* The window and the data source are stated, not hovered: a call count
      without its range is unreadable. */
   #skillsSummary{color:var(--muted);font-size:12px;margin:-6px 0 10px}
+  .chips{display:flex;gap:7px;flex-wrap:wrap;margin:0 0 10px}
+  .chip{border:1px solid var(--border);border-radius:999px;padding:3px 11px;font-size:11.5px;
+     color:var(--muted);cursor:pointer;font-family:inherit;background:transparent;
+     font-variant-numeric:tabular-nums}
+  .chip:hover{border-color:var(--accent);color:var(--text)}
+  .chip.on{border-color:var(--accent);color:var(--text);background:var(--panel-2)}
+  .chip:disabled{opacity:.5;cursor:default;border-color:var(--border);color:var(--muted)}
   .upd-btn{background:transparent;border:1px solid var(--border);border-radius:999px;padding:2px 11px;font-size:11px;color:var(--muted);cursor:pointer;font-family:inherit;transition:border-color .15s,color .15s}
   .upd-btn:hover{border-color:var(--accent);color:var(--text)}
   .upd-btn:disabled{opacity:.55;cursor:default}
@@ -163,6 +170,7 @@
     <span class="tot" id="skillsSum" style="margin-left:8px"></span>
   </h2>
   <div id="skillsSummary"></div>
+  <div class="chips" id="skillsChips"></div>
   <div id="skillsList"><div class="empty">loading…</div></div>
 </div>
 
@@ -429,23 +437,63 @@ async function fetchSkills(){
   return d;
 }
 
-function renderSkills(d){
-  const list=d.skills||[];
-  const unused=d.unused||0;
-  $("skillsSum").textContent=`${unused} with 0 calls`;
-  // The cost totals stay in the tooltip: they are the pruning signal, but the
-  // block's headline should read as call statistics, not as a cost report.
-  $("skillsSum").title=`never-called skills: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
-  // Same shape as the sessions block: the pill counts what the list shows.
-  $("skillsRange").textContent=`${list.length} skills`;
-  // What the block is, over which window, from what it is counted. Stated in
-  // the panel, above the empty-state return, so it is always on screen.
-  $("skillsSummary").textContent=`Last 30 days skill call statistics, data from `
-    +`${d.sessionsScanned||0} session files (refreshed ${fmtEvery(SKILLS_MS)}).`;
-  if(!list.length){$("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';return;}
-  const max=Math.max(...list.map(s=>s.calls||0),1);
-  $("skillsList").innerHTML=list.map(s=>{
-    const pct=((s.calls||0)/max)*100;
+// Which harness the list is showing. "all" is the flat list, "never" the
+// pruning tail; a harness key keeps only the skills that harness called, sorted
+// by its own count, so "what does codex lean on" is one click, not a scan.
+let skillsData=null, skillsFilter="all";
+const SKILL_TABS=[["pi","pi"],["codex","codex"],["claude","claude code"]];
+
+function skillRows(){
+  const all=(skillsData&&skillsData.skills)||[];
+  const rows=all.map(s=>({...s, n: skillsFilter==="all"||skillsFilter==="never"
+    ? (s.calls||0) : ((s.byHarness||{})[skillsFilter]||0)}));
+  const keep=rows.filter(s=>skillsFilter==="all" ? true
+    : skillsFilter==="never" ? !s.calls : s.n>0);
+  // The active view's own count leads, then the total, then what it costs.
+  return keep.sort((a,b)=>(b.n-a.n)||(b.calls-a.calls)||(b.cost-a.cost)||a.name.localeCompare(b.name));
+}
+
+function renderSkillChips(){
+  const all=(skillsData&&skillsData.skills)||[];
+  const calls=k=>all.reduce((sum,s)=>sum+((s.byHarness||{})[k]||0),0);
+  const rows=k=>all.filter(s=>(s.byHarness||{})[k]).length;
+  const tabs=[["all",`all · ${all.length} skills`],
+    ...SKILL_TABS.map(([k,label])=>[k,`${label} · ${calls(k)} calls`]),
+    ["never",`never called · ${all.filter(s=>!s.calls).length} skills`]];
+  $("skillsChips").innerHTML=tabs.map(([key,text])=>{
+    const on=key===skillsFilter?" on":"";
+    const off=key!=="all"&&key!=="never"&&key!==skillsFilter&&!calls(key)?" disabled":"";
+    const tip=key==="all"||key==="never"?"":` title="${rows(key)} skills called by ${escAttr(key)}"`;
+    return `<button class="chip${on}${off}" data-skill-tab="${key}" aria-pressed="${key===skillsFilter}"${tip}>${esc(text)}</button>`;
+  }).join("");
+  $("skillsChips").querySelectorAll("[data-skill-tab]").forEach(b=>{
+    b.addEventListener("click",()=>{
+      if(b.disabled)return;
+      skillsFilter=b.dataset.skillTab;
+      renderSkillChips(); renderSkillRows();
+    });
+  });
+}
+
+function renderSkillRows(){
+  const all=(skillsData&&skillsData.skills)||[];
+  const rows=skillRows();
+  // Same shape as the sessions block: the pill counts what the list shows, and
+  // names the total when a tab is hiding most of it.
+  $("skillsRange").textContent=skillsFilter==="all"||!all.length
+    ? `${all.length} skills` : `${rows.length} of ${all.length} skills`;
+  if(!all.length){
+    $("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';
+    return;
+  }
+  if(!rows.length){
+    const label=skillsFilter==="never"?"never called":`${skillsFilter} skill call`;
+    $("skillsList").innerHTML=`<div class="empty">no ${esc(label)} in the last 30 days</div>`;
+    return;
+  }
+  const max=Math.max(...rows.map(s=>s.n||0),1);
+  $("skillsList").innerHTML=rows.map(s=>{
+    const pct=((s.n||0)/max)*100;
     const tags=[
       s.disabled?`<span class="pill" title="disable-model-invocation: true — kept out of the system prompt, only ever run by hand">model-off</span>`:"",
     ].filter(Boolean).join(" ");
@@ -453,19 +501,37 @@ function renderSkills(d){
     // it lives in the tooltip rather than on the row.
     const where=[s.source, s.path, s.disabled?`${s.cost} chars (not injected)`:`${s.cost} chars`]
       .filter(Boolean).join(" · ");
-    // Harnesses that loaded it, busiest first — the "who calls this" answer.
-    const by=Object.entries(s.byHarness||{}).sort((a,b)=>b[1]-a[1])
+    // Harnesses that loaded it, busiest first — the "who calls this" answer. On a
+    // harness tab the right-hand count already is that harness's number, so the
+    // breakdown would only repeat it.
+    const by=skillsFilter==="all" ? Object.entries(s.byHarness||{}).sort((a,b)=>b[1]-a[1])
       .map(([k,v])=>`<span title="${escAttr(k)} loaded it ${v} time${v===1?"":"s"}">${esc(k)} ${v}</span>`)
-      .join('<span class="sep">·</span>');
+      .join('<span class="sep">·</span>') : "";
     const aux=[
       by,
       s.lastUsed?`<span title="last call ${escAttr(s.lastUsed)}">last ${esc(fmtWhen(s.lastUsed))}</span>`:`<span>never called</span>`,
     ].filter(Boolean).join('<span class="sep">·</span>');
-    const right=s.calls?`${s.calls} call${s.calls===1?"":"s"}`:"0 calls";
-    return `<div class="row${s.calls?"":" idle"}"><div class="row-top"><span class="name" title="${escAttr(where)}">${esc(s.name)} ${tags}</span><span class="cost">${right}</span></div>
+    const right=s.n?`${s.n} call${s.n===1?"":"s"}`:"0 calls";
+    return `<div class="row${s.n?"":" idle"}"><div class="row-top"><span class="name" title="${escAttr(where)}">${esc(s.name)} ${tags}</span><span class="cost">${right}</span></div>
       <div class="toks">${aux}</div>
       <div class="bar"><div style="width:${Math.max(pct,1.2)}%"></div></div></div>`;
   }).join("");
+}
+
+function renderSkills(d){
+  skillsData=d;
+  const list=d.skills||[];
+  const unused=d.unused||0;
+  $("skillsSum").textContent=`${unused} with 0 calls`;
+  // The cost totals stay in the tooltip: they are the pruning signal, but the
+  // block's headline should read as call statistics, not as a cost report.
+  $("skillsSum").title=`never-called skills: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
+  // What the block is, over which window, from what it is counted. Stated in
+  // the panel, above the empty-state return, so it is always on screen.
+  $("skillsSummary").textContent=`Last 30 days skill call statistics, data from `
+    +`${d.sessionsScanned||0} session files (refreshed ${fmtEvery(SKILLS_MS)}).`;
+  renderSkillChips();
+  renderSkillRows();
 }
 
 async function applyCards(data){

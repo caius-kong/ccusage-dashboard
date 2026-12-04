@@ -637,7 +637,7 @@ class SkillWiringTest(unittest.TestCase):
     def test_panel_shows_the_pruning_summary(self) -> None:
         """The header counts the rows it lists and totals the zero-use tail."""
         self.assertIn('id="skillsRange"', self.html)
-        self.assertIn("`${list.length} skills`", self.html)
+        self.assertIn("`${rows.length} of ${all.length} skills`", self.html)
         self.assertIn('id="skillsSum"', self.html)
         self.assertIn("with 0 calls", self.html)
         self.assertIn("model-off", self.html)
@@ -648,9 +648,26 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn('id="skillsSummary"', self.html)
         self.assertIn("Last 30 days skill call statistics, data from ", self.html)
         self.assertIn("${d.sessionsScanned||0} session files", self.html)
-        # it must be written before the empty-state return, so 0 rows still explain
-        summary = self.html.index('$("skillsSummary").textContent')
-        self.assertLess(summary, self.html.index("no skill installed or loaded"))
+        # it must be written before the rows render, which owns the empty state
+        block = self.html[self.html.index("function renderSkills(d){"):]
+        block = block[:block.index("\n}\n")]
+        self.assertLess(block.index('$("skillsSummary").textContent'),
+                        block.index("renderSkillRows();"))
+
+    def test_list_can_be_filtered_by_harness(self) -> None:
+        """One flat list, one tab per harness: 'what does codex lean on' is a click."""
+        self.assertIn('id="skillsChips"', self.html)
+        self.assertIn('const SKILL_TABS=[["pi","pi"],["codex","codex"],["claude","claude code"]]', self.html)
+        self.assertIn('data-skill-tab="${key}"', self.html)
+        # a harness tab ranks by that harness's own count, not the combined total
+        self.assertIn("((s.byHarness||{})[skillsFilter]||0)", self.html)
+        self.assertIn("(b.n-a.n)||(b.calls-a.calls)||(b.cost-a.cost)||a.name.localeCompare(b.name)", self.html)
+        # an empty harness stays visible but unclickable, so 0 is information
+        self.assertIn('key!==skillsFilter&&!calls(key)?" disabled"', self.html)
+        # the pill must describe the filtered list, not the whole inventory
+        self.assertIn("`${rows.length} of ${all.length} skills`", self.html)
+        self.assertIn('aria-pressed="${key===skillsFilter}"', self.html)
+        self.assertIn("no ${esc(label)} in the last 30 days", self.html)
 
     def test_each_block_states_its_own_refresh_cadence(self) -> None:
         """One "auto-refresh 60s" hint would misrepresent the hourly skills scan."""
