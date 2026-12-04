@@ -481,7 +481,8 @@ function renderSkillChips(){
     const on=key===skillsFilter?" on":"";
     const from=roots(key);
     const tip=`${installed(key)} installed for ${key}${from?` (${from})`:""}, `
-      +`${meta.called||0} called, ${meta.calls||0} calls`;
+      +`${meta.called||0} called, ${meta.calls||0} calls — `
+      +`${meta.pushed||0} pushed by the harness, ${(meta.calls||0)-(meta.pushed||0)} read by the model`;
     return `<button class="chip tip${on}" data-skill-tab="${key}" aria-pressed="${key===skillsFilter}" `
       +`data-tip="${escAttr(tip)}">`
       +`${esc(label)} · ${installed(key)} skills</button>`;
@@ -528,7 +529,11 @@ function renderSkillRows(){
     // the number already on the right.
     const others=Object.entries(s.byHarness||{}).filter(([k,v])=>k!==skillsFilter&&v)
       .sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${esc(k)} ${v}`).join(" · ");
+    // Who put it in the context: the harness injected it, or the model read it.
+    const pushed=(s.pushed||{})[skillsFilter]||0;
     const aux=[
+      pushed?`<span title="the harness injected it ${pushed} time${pushed===1?"":"s"}; `
+        +`the model read the file itself the other ${s.n-pushed}">pushed ${pushed}</span>`:"",
       others?`<span title="also loaded by another harness">also ${others}</span>`:"",
       // `lastUsed` is global, so on a harness tab it would claim a date for a
       // skill this harness never loaded.

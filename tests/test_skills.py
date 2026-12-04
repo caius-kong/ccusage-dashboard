@@ -465,6 +465,34 @@ class SkillInventoryTest(unittest.TestCase):
                              "arguments": {"path": "/Users/x/.agents/skills/computer-use/SKILL.md"}}]}}])
         data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
         self.assertEqual([(r["name"], r["calls"]) for r in data["skills"]], [("orca-computer-use", 1)])
+        # a folded call keeps its push flag, and an injection in the same window
+        # promotes a call that a read had already recorded
+        self._session([{"type": "message", "timestamp": FRESH,
+                        "message": {"role": "user", "content": [
+                            {"type": "text",
+                             "text": '<skill name="computer-use" location="/x/SKILL.md">\nbody\n</skill>'}]}}])
+        folded = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
+        row = next(r for r in folded["skills"] if r["name"] == "orca-computer-use")
+        self.assertEqual(row["pushed"], {"pi": 1})
+        self.assertEqual(row["calls"], 1)  # still one call: same turn
+
+    def test_a_call_says_whether_the_harness_pushed_it_or_the_model_read_it(self) -> None:
+        """Two different behaviours: the harness injecting a skill vs the model reading it."""
+        self._skill("injected", "pushed into the context")
+        self._skill("pulled", "the model read this one")
+        self._session([
+            load("injected"),
+            {"type": "message", "timestamp": FRESH,
+             "message": {"role": "assistant", "content": [
+                 {"type": "toolCall", "name": "read", "arguments": {"path": "/s/pulled/SKILL.md"}}]}},
+        ])
+        data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
+        rows = {r["name"]: r for r in data["skills"]}
+        self.assertEqual(rows["injected"]["pushed"], {"pi": 1})
+        self.assertEqual(rows["injected"]["calls"], 1)
+        self.assertEqual(rows["pulled"]["pushed"], {})
+        self.assertEqual(rows["pulled"]["calls"], 1)
+        self.assertEqual(data["perHarness"]["pi"]["pushed"], 1)
 
     def test_each_harness_reports_what_it_has_and_what_it_used(self) -> None:
         """pi and codex share ~/.agents/skills, so ownership is the union of roots."""
@@ -721,6 +749,9 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn("@media (max-width:660px)", self.html)
         self.assertIn('data-tip="${escAttr(where)}"', self.html)
         self.assertIn("Object.entries((per[k]||{}).roots||{})", self.html)
+        # the chip explains the push/read split too
+        self.assertIn("pushed by the harness, ${(meta.calls||0)-(meta.pushed||0)} read by the model", self.html)
+        self.assertIn("pushed ${pushed}</span>", self.html)
         # the tooltip points at the copy this harness reads, not another's
         self.assertIn("const mine=(s.copies||{})[skillsFilter]||{source:s.source, path:s.path};", self.html)
         self.assertIn("no skill installed for ${esc(skillsFilter)}", self.html)

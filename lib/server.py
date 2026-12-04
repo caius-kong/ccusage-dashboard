@@ -1154,12 +1154,14 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
             if not any(marker in raw for marker in _SKILL_MARKERS):
                 continue
 
-            def touch(name, ts):
+            def touch(name, ts, pushed):
                 row = stats.get(name)
                 if row is None:
-                    row = stats[name] = {"calls": 0, "by": {}, "last": 0}
+                    row = stats[name] = {"calls": 0, "by": {}, "pushed": {}, "last": 0}
                 row["calls"] += 1
                 row["by"][agent] = row["by"].get(agent, 0) + 1
+                if pushed:  # the harness put it in the context; otherwise the model read it
+                    row["pushed"][agent] = row["pushed"].get(agent, 0) + 1
                 if ts and ts > row["last"]:
                     row["last"] = ts
 
@@ -1180,16 +1182,23 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
                 ts = _entry_ts(rec.get("timestamp"))
                 if ts is not None and ts < cutoff:
                     continue  # a session file can hold records older than its mtime
-                def call(name, ts):
+                def call(name, ts, pushed=False):
                     prev = recent.get(name)
                     if ts is not None and prev is not None and ts - prev <= _CALL_WINDOW:
-                        return  # same turn: the injection and its read are one call
-                    touch(name, ts)
+                        # Same turn: the injection and its read are one call. If the
+                        # read was seen first and the harness then injected the same
+                        # skill, the push is what explains it, so promote the flag.
+                        if pushed:
+                            row = stats.get(name)
+                            if row is not None and not row["pushed"].get(agent):
+                                row["pushed"][agent] = row["pushed"].get(agent, 0) + 1
+                        return
+                    touch(name, ts, pushed)
                     if ts is not None:
                         recent[name] = ts
 
                 for name in dict.fromkeys(touched):
-                    call(name, ts)
+                    call(name, ts)  # a read or Skill tool call: the model pulled it
                 if not text or role != "user":
                     continue  # assistant/developer prose must never count
                 names = set(_RE_SKILL_LOAD.findall(text)) | set(_RE_SKILL_BLOCK.findall(text))
@@ -1197,7 +1206,7 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
                 names.update(os.path.basename(d.rstrip("/")) for d in _RE_SKILL_DIR.findall(text))
                 for name in names:
                     if name:
-                        call(name, ts)
+                        call(name, ts, pushed=True)  # an injection block: the harness pushed it
 
     inv = installed_skills(cwds, containers=containers)
     # A read names a skill by its directory, the inventory by its frontmatter
@@ -1215,10 +1224,12 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
         if name in inv or target is None:
             continue
         ghost = stats.pop(name)
-        row = stats.setdefault(target, {"calls": 0, "by": {}, "last": 0})
+        row = stats.setdefault(target, {"calls": 0, "by": {}, "pushed": {}, "last": 0})
         row["calls"] += ghost["calls"]
         for harness, count in ghost["by"].items():
             row["by"][harness] = row["by"].get(harness, 0) + count
+        for harness, count in ghost["pushed"].items():
+            row["pushed"][harness] = row["pushed"].get(harness, 0) + count
         row["last"] = max(row["last"], ghost["last"])
     # What is left is a name that exists only as text in the logs: an eval
     # snapshot copied under /tmp, a repo outside the scanned roots, or prose
@@ -1229,6 +1240,7 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
             "name": name,
             "calls": stats[name]["calls"],
             "byHarness": stats[name]["by"],
+            "pushed": stats[name]["pushed"],
             "lastUsed": _iso(stats[name]["last"]),
         }
         for name in stats
@@ -1240,6 +1252,7 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
             "name": name,
             "calls": 0,
             "byHarness": {},
+            "pushed": {},
             "lastUsed": "",
         }
         row.update(
@@ -1256,12 +1269,13 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
     # What each harness has and what it actually used. A call is attributed to the
     # harness whose session made it, so a harness can call a skill another harness
     # owns; "called" therefore counts the intersection with what it has installed.
-    per_harness = {name: {"installed": 0, "called": 0, "calls": 0, "roots": {}}
+    per_harness = {name: {"installed": 0, "called": 0, "calls": 0, "pushed": 0, "roots": {}}
                    for name in HARNESSES}
     for row in merged:
         for harness in row["harnesses"]:
             stats_h = per_harness.setdefault(
-                harness, {"installed": 0, "called": 0, "calls": 0, "roots": {}})
+                harness, {"installed": 0, "called": 0, "calls": 0, "pushed": 0, "roots": {}})
+            stats_h["pushed"] += row["pushed"].get(harness, 0)
             stats_h["installed"] += 1
             # Which of this harness's own roots the skill comes from, so the chip
             # can explain "98" instead of leaving the reader to guess.
