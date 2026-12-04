@@ -750,9 +750,16 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn('data-tip="${escAttr(where)}"', self.html)
         self.assertIn("Object.entries((per[k]||{}).roots||{})", self.html)
         # the chip explains the manual/automatic split too
-        self.assertIn("forced by a typed command, ", self.html)
-        self.assertIn("${(meta.calls||0)-(meta.manual||0)} the model loaded itself", self.html)
-        self.assertIn("manual ${manual}</span>", self.html)
+        self.assertIn("the model loaded itself, ", self.html)
+        self.assertIn("${meta.manual||0} forced by a typed command", self.html)
+        # codex's automatic path is a shell read, which leaves no record: the chip
+        # must not print a 0 it cannot know
+        self.assertIn("forced by a typed command; automatic loads are not visible", self.html)
+        # every row states both numbers and the rate behind them
+        self.assertIn("auto ${auto} · manual ${manual}", self.html)
+        self.assertIn('${rate}% automatic — the model loaded it', self.html)
+        # codex's automatic path leaves no record: say "not measurable", not 0
+        self.assertIn("manual ${manual} · auto not measurable", self.html)
         # the tooltip points at the copy this harness reads, not another's
         self.assertIn("const mine=(s.copies||{})[skillsFilter]||{source:s.source, path:s.path};", self.html)
         self.assertIn("no skill installed for ${esc(skillsFilter)}", self.html)

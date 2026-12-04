@@ -482,8 +482,11 @@ function renderSkillChips(){
     const from=roots(key);
     const tip=`${installed(key)} installed for ${key}${from?` (${from})`:""}, `
       +`${meta.called||0} called, ${meta.calls||0} calls — `
-      +`${meta.manual||0} forced by a typed command, `
-      +`${(meta.calls||0)-(meta.manual||0)} the model loaded itself`;
+      + (key==="codex"
+          // codex's automatic path is a shell read: printing a number would be a lie
+          ? `${meta.manual||0} forced by a typed command; automatic loads are not visible`
+          : `${(meta.calls||0)-(meta.manual||0)} the model loaded itself, `
+            + `${meta.manual||0} forced by a typed command`);
     return `<button class="chip tip${on}" data-skill-tab="${key}" aria-pressed="${key===skillsFilter}" `
       +`data-tip="${escAttr(tip)}">`
       +`${esc(label)} · ${installed(key)} skills</button>`;
@@ -530,13 +533,21 @@ function renderSkillRows(){
     // the number already on the right.
     const others=Object.entries(s.byHarness||{}).filter(([k,v])=>k!==skillsFilter&&v)
       .sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${esc(k)} ${v}`).join(" · ");
-    // Manual vs automatic: a typed command (pi /skill:name, codex $name, claude
-    // /name) forces the load; otherwise the model read the file because its
-    // description matched the task.
+    // The split the panel exists to show: how much of this skill's use is the
+    // model deciding for itself. A typed command (pi /skill:name, codex $name,
+    // claude /name) forces the load; everything else the model read on demand.
     const manual=(s.manual||{})[skillsFilter]||0;
+    const auto=s.n-manual;
+    const rate=s.n?Math.round((auto/s.n)*100):0;
+    // codex reads a skill by running `cat` in its shell, which leaves no record:
+    // its automatic count is not measurable, and printing 0 would be a lie.
+    const measurable=skillsFilter!=="codex";
     const aux=[
-      manual?`<span title="forced by a typed command ${manual} time${manual===1?"":"s"}; `
-        +`the model loaded it itself the other ${s.n-manual}">manual ${manual}</span>`:"",
+      measurable
+        ? `<span title="${rate}% automatic — the model loaded it ${auto} time${auto===1?"":"s"}, `
+          + `a typed command forced it ${manual}">auto ${auto} · manual ${manual}</span>`
+        : `<span title="codex loads a skill by reading the file through its shell, which leaves no `
+          + `record, so its automatic count cannot be measured">manual ${manual} · auto not measurable</span>`,
       others?`<span title="also loaded by another harness">also ${others}</span>`:"",
       // `lastUsed` is global, so on a harness tab it would claim a date for a
       // skill this harness never loaded.
