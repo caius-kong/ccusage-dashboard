@@ -804,6 +804,7 @@ _SKILL_SOURCES = [
     ("claude", ".claude/projects"),
     ("codex", ".codex/sessions"),
 ]
+HARNESSES = ("pi", "claude", "codex")
 # Two injection shapes exist: pi writes `<skill name="X" location="...">`, codex
 # writes a block `<skill>\n<name>X</name>\n<path>...</path>`.
 # Two records of the same turn sit seconds apart; two real invocations do not.
@@ -847,7 +848,19 @@ _SKILL_CONTAINERS = [
     ("npm", ".pi/agent/npm/node_modules/*/*/skills"),
     ("git", ".pi/agent/git/*/*/*/skills"),
 ]
-_PROJECT_CONTAINERS = (".pi/skills", ".agents/skills")
+# Which harnesses load from which root. `~/.agents/skills` is the shared tree:
+# codex records it verbatim in its injection block, and pi lists it too.
+_SOURCE_HARNESSES = {
+    "pi": ("pi",),
+    "agents": ("pi", "codex"),
+    "claude": ("claude",),
+    "codex": ("codex",),
+    "npm": ("pi",),
+    "git": ("pi",),
+    "project": ("pi",),
+    "project-shared": ("pi", "codex"),
+}
+_PROJECT_CONTAINERS = (("project", ".pi/skills"), ("project-shared", ".agents/skills"))
 # A cwd is skipped when it is a scratch tree: eval runs copy skills into /tmp and
 # *-workspace/ snapshots, and those must not enter the inventory.
 _EVAL_PATH_MARKERS = ("/tmp/", "/var/folders/", "/private/var/", "-workspace/", "/evals/")
@@ -934,15 +947,19 @@ def project_skill_containers(cwds) -> list:
     out = []
     live = [c for c in cwds if c and not any(m in c + "/" for m in _EVAL_PATH_MARKERS)]
     for cwd in list(dict.fromkeys(live))[:_MAX_PROJECT_CWDS]:
-        for rel in _PROJECT_CONTAINERS:
+        for source, rel in _PROJECT_CONTAINERS:
             # A repo path may contain glob metacharacters ([, *, ?); escape the cwd
             # half so such a repo still resolves instead of silently matching nothing.
-            out.append(("project", os.path.join(glob.escape(cwd), rel)))
+            out.append((source, os.path.join(glob.escape(cwd), rel)))
     return out
 
 
 def installed_skills(project_cwds=(), containers=None) -> dict:
-    """name -> {name, path, source, cost, disabled} for every installed skill.
+    """name -> {name, path, source, cost, disabled, harnesses} for every installed skill.
+
+    `harnesses` is every harness whose roots carry this name: the shared
+    ~/.agents/skills tree belongs to pi and codex, so one skill can be owned by
+    both, and the keep-pricier rule below only chooses which copy is displayed.
 
     `cost` is what this skill's metadata costs the system prompt every turn:
     len(name) + len(description), whitespace collapsed. `containers` is a
@@ -970,14 +987,21 @@ def installed_skills(project_cwds=(), containers=None) -> dict:
                 name = str(fm.get("name") or rel).strip() or rel
                 desc = " ".join(str(fm.get("description") or "").split())
                 cost = len(name) + len(desc)
+                harnesses = list(_SOURCE_HARNESSES.get(source, ("pi",)))
                 prev = found.get(name)
-                if prev is not None and prev["cost"] >= cost:
-                    continue  # same skill installed twice: keep the pricier copy
+                if prev is not None:
+                    for harness in harnesses:
+                        if harness not in prev["harnesses"]:
+                            prev["harnesses"].append(harness)
+                    if prev["cost"] >= cost:
+                        continue  # same skill installed twice: keep the pricier copy
+                    harnesses = prev["harnesses"]  # the pricier copy wins, the union stays
                 found[name] = {
                     "name": name,
                     "path": _short_path(skill_md, home),
                     "source": source,
                     "cost": cost,
+                    "harnesses": harnesses,
                     "disabled": str(fm.get("disable-model-invocation", "")).strip().lower() == "true",
                 }
     return found
@@ -1212,13 +1236,26 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
         }
         row.update(
             {"installed": True, "cost": info["cost"], "disabled": info["disabled"],
-             "source": info["source"], "path": info["path"]}
+             "source": info["source"], "path": info["path"],
+             "harnesses": list(info.get("harnesses") or [])}
         )
         merged.append(row)
     # Calls first, then cost: the never-called tail is ordered by what it costs the
     # system prompt every turn, i.e. by what deleting it would buy back.
     merged.sort(key=lambda r: (-r["calls"], -r["cost"], r["name"]))
     unused = [r for r in merged if not r["calls"]]
+    # What each harness has and what it actually used. A call is attributed to the
+    # harness whose session made it, so a harness can call a skill another harness
+    # owns; "called" therefore counts the intersection with what it has installed.
+    per_harness = {name: {"installed": 0, "called": 0, "calls": 0} for name in HARNESSES}
+    for row in merged:
+        for harness in row["harnesses"]:
+            stats_h = per_harness.setdefault(harness, {"installed": 0, "called": 0, "calls": 0})
+            stats_h["installed"] += 1
+            calls_h = row["byHarness"].get(harness, 0)
+            stats_h["calls"] += calls_h
+            if calls_h:
+                stats_h["called"] += 1
     return {
         "days": days,
         "sessionsScanned": sessions_in_window,
@@ -1227,6 +1264,7 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
         "unused": len(unused),
         "promptCost": sum(r["cost"] for r in merged if not r["disabled"]),
         "unusedCost": sum(r["cost"] for r in unused if not r["disabled"]),
+        "perHarness": per_harness,
         "skills": merged,
     }
 

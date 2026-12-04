@@ -438,8 +438,9 @@ async function fetchSkills(){
 }
 
 // Which harness the list is showing. "all" is the flat list, "never" the
-// pruning tail; a harness key keeps only the skills that harness called, sorted
-// by its own count, so "what does codex lean on" is one click, not a scan.
+// pruning tail; a harness key keeps the skills that harness has installed,
+// ranked by its own call count, so "what does codex have, and what does it
+// actually use" is one click.
 let skillsData=null, skillsFilter="all";
 const SKILL_TABS=[["pi","pi"],["codex","codex"],["claude","claude code"]];
 
@@ -448,22 +449,25 @@ function skillRows(){
   const rows=all.map(s=>({...s, n: skillsFilter==="all"||skillsFilter==="never"
     ? (s.calls||0) : ((s.byHarness||{})[skillsFilter]||0)}));
   const keep=rows.filter(s=>skillsFilter==="all" ? true
-    : skillsFilter==="never" ? !s.calls : s.n>0);
+    : skillsFilter==="never" ? !s.calls
+    : (s.harnesses||[]).includes(skillsFilter));
   // The active view's own count leads, then the total, then what it costs.
   return keep.sort((a,b)=>(b.n-a.n)||(b.calls-a.calls)||(b.cost-a.cost)||a.name.localeCompare(b.name));
 }
 
 function renderSkillChips(){
   const all=(skillsData&&skillsData.skills)||[];
-  const calls=k=>all.reduce((sum,s)=>sum+((s.byHarness||{})[k]||0),0);
-  const rows=k=>all.filter(s=>(s.byHarness||{})[k]).length;
+  const per=(skillsData&&skillsData.perHarness)||{};
+  const installed=k=>(per[k]||{}).installed||0;
   const tabs=[["all",`all · ${all.length} skills`],
-    ...SKILL_TABS.map(([k,label])=>[k,`${label} · ${calls(k)} calls`]),
+    ...SKILL_TABS.map(([k,label])=>[k,`${label} · ${installed(k)} skills`]),
     ["never",`never called · ${all.filter(s=>!s.calls).length} skills`]];
   $("skillsChips").innerHTML=tabs.map(([key,text])=>{
     const on=key===skillsFilter?" on":"";
-    const off=key!=="all"&&key!=="never"&&key!==skillsFilter&&!calls(key)?" disabled":"";
-    const tip=key==="all"||key==="never"?"":` title="${rows(key)} skills called by ${escAttr(key)}"`;
+    const off=key!=="all"&&key!=="never"&&key!==skillsFilter&&!installed(key)?" disabled":"";
+    const meta=per[key]||{};
+    const tip=key==="all"||key==="never"?""
+      :` title="${installed(key)} installed for ${escAttr(key)}, ${meta.called||0} of them called (${meta.calls||0} calls)"`;
     return `<button class="chip${on}${off}" data-skill-tab="${key}" aria-pressed="${key===skillsFilter}"${tip}>${esc(text)}</button>`;
   }).join("");
   $("skillsChips").querySelectorAll("[data-skill-tab]").forEach(b=>{
@@ -482,12 +486,17 @@ function renderSkillRows(){
   // names the total when a tab is hiding most of it.
   $("skillsRange").textContent=skillsFilter==="all"||!all.length
     ? `${all.length} skills` : `${rows.length} of ${all.length} skills`;
+  // Same scope for the zero-call total: on the codex tab it counts codex's dead
+  // skills, not every harness's.
+  const zero=rows.filter(r=>!r.n).length;
+  $("skillsSum").textContent=`${zero} with 0 calls`;
   if(!all.length){
     $("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';
     return;
   }
   if(!rows.length){
-    const label=skillsFilter==="never"?"never called":`${skillsFilter} skill call`;
+    const label=skillsFilter==="never"?"skill with no call"
+      :`skill installed for ${skillsFilter}`;
     $("skillsList").innerHTML=`<div class="empty">no ${esc(label)} in the last 30 days</div>`;
     return;
   }
@@ -520,15 +529,15 @@ function renderSkillRows(){
 
 function renderSkills(d){
   skillsData=d;
-  const list=d.skills||[];
-  const unused=d.unused||0;
-  $("skillsSum").textContent=`${unused} with 0 calls`;
   // The cost totals stay in the tooltip: they are the pruning signal, but the
   // block's headline should read as call statistics, not as a cost report.
   $("skillsSum").title=`never-called skills: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
   // What the block is, over which window, from what it is counted. Stated in
   // the panel, above the empty-state return, so it is always on screen.
-  $("skillsSummary").textContent=`Last 30 days skill call statistics, data from `
+  const per=d.perHarness||{};
+  const scope=SKILL_TABS.map(([k,label])=>`${label} ${(per[k]||{}).installed||0} installed`
+    +` / ${(per[k]||{}).called||0} called`).join(" · ");
+  $("skillsSummary").textContent=`Last 30 days · ${scope} · data from `
     +`${d.sessionsScanned||0} session files (refreshed ${fmtEvery(SKILLS_MS)}).`;
   renderSkillChips();
   renderSkillRows();

@@ -466,6 +466,34 @@ class SkillInventoryTest(unittest.TestCase):
         data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
         self.assertEqual([(r["name"], r["calls"]) for r in data["skills"]], [("orca-computer-use", 1)])
 
+    def test_each_harness_reports_what_it_has_and_what_it_used(self) -> None:
+        """pi and codex share ~/.agents/skills, so ownership is the union of roots."""
+        self._skill("shared", "in the agents tree")
+        self._skill("pi-only", "only pi has this")
+        self._session([load("shared")])
+        data = server.scan_skill_usage(
+            30, roots=[("pi", self.tmp)], now=NOW,
+            containers=[("agents", str(self.skills_dir))],
+        )
+        self.assertEqual(data["perHarness"]["pi"], {"installed": 2, "called": 1, "calls": 1})
+        # the agents root belongs to codex too, even though no codex session ran here
+        self.assertEqual(data["perHarness"]["codex"], {"installed": 2, "called": 0, "calls": 0})
+        self.assertEqual(data["perHarness"]["claude"], {"installed": 0, "called": 0, "calls": 0})
+        self.assertEqual(sorted(data["skills"][0]["harnesses"]), ["codex", "pi"])
+
+    def test_a_pricier_duplicate_keeps_the_other_roots_ownership(self) -> None:
+        """Same skill in the shared tree and in claude's: one row, three owners."""
+        shared = Path(self.tmp) / "shared"
+        claude = Path(self.tmp) / "claude"
+        for root, desc in ((shared, "short"), (claude, "a much longer description")):
+            path = root / "caveman" / "SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(f"---\nname: caveman\ndescription: {desc}\n---\n", encoding="utf-8")
+        inv = server.installed_skills(containers=[("agents", str(shared)), ("claude", str(claude))])
+        self.assertEqual(sorted(inv["caveman"]["harnesses"]), ["claude", "codex", "pi"])
+        self.assertIn("/claude/", inv["caveman"]["path"])  # the pricier copy is the one shown
+        self.assertEqual(inv["caveman"]["cost"], len("caveman") + len("a much longer description"))
+
     def test_usage_joins_onto_the_inventory_row(self) -> None:
         self._skill("grilling", "press the user on a plan")
         self._session([load("grilling")])
@@ -526,8 +554,8 @@ class SkillInventoryTest(unittest.TestCase):
         pairs = server.project_skill_containers(["/repo/a", "/repo/a", "/repo/b"])
         self.assertEqual(
             pairs,
-            [("project", "/repo/a/.pi/skills"), ("project", "/repo/a/.agents/skills"),
-             ("project", "/repo/b/.pi/skills"), ("project", "/repo/b/.agents/skills")],
+            [("project", "/repo/a/.pi/skills"), ("project-shared", "/repo/a/.agents/skills"),
+             ("project", "/repo/b/.pi/skills"), ("project-shared", "/repo/b/.agents/skills")],
         )
 
     def test_eval_working_directories_do_not_contribute_skill_trees(self) -> None:
@@ -537,7 +565,8 @@ class SkillInventoryTest(unittest.TestCase):
              "/r/skills/evals/fixture", "/repo/live"]
         )
         self.assertEqual(
-            pairs, [("project", "/repo/live/.pi/skills"), ("project", "/repo/live/.agents/skills")]
+            pairs, [("project", "/repo/live/.pi/skills"),
+                    ("project-shared", "/repo/live/.agents/skills")]
         )
 
     def test_session_cwd_is_read_from_each_harness_shape(self) -> None:
@@ -639,14 +668,15 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn('id="skillsRange"', self.html)
         self.assertIn("`${rows.length} of ${all.length} skills`", self.html)
         self.assertIn('id="skillsSum"', self.html)
-        self.assertIn("with 0 calls", self.html)
+        self.assertIn("`${zero} with 0 calls`", self.html)
         self.assertIn("model-off", self.html)
 
     def test_panel_states_its_window_and_data_source(self) -> None:
         """A call count without its range is unreadable, so the panel says it in
         plain text — not in a tooltip — and names what it was counted from."""
         self.assertIn('id="skillsSummary"', self.html)
-        self.assertIn("Last 30 days skill call statistics, data from ", self.html)
+        self.assertIn("Last 30 days · ", self.html)
+        self.assertIn("installed", self.html)
         self.assertIn("${d.sessionsScanned||0} session files", self.html)
         # it must be written before the rows render, which owns the empty state
         block = self.html[self.html.index("function renderSkills(d){"):]
@@ -655,18 +685,27 @@ class SkillWiringTest(unittest.TestCase):
                         block.index("renderSkillRows();"))
 
     def test_list_can_be_filtered_by_harness(self) -> None:
-        """One flat list, one tab per harness: 'what does codex lean on' is a click."""
+        """A tab is what that harness HAS installed; the row number is what it called."""
         self.assertIn('id="skillsChips"', self.html)
         self.assertIn('const SKILL_TABS=[["pi","pi"],["codex","codex"],["claude","claude code"]]', self.html)
         self.assertIn('data-skill-tab="${key}"', self.html)
-        # a harness tab ranks by that harness's own count, not the combined total
+        # membership, not activity: a skill installed for pi shows up even at 0 calls
+        self.assertIn('(s.harnesses||[]).includes(skillsFilter)', self.html)
+        # the tab count is the installed count, and the row count is that harness's calls
+        self.assertIn("`${label} · ${installed(k)} skills`", self.html)
         self.assertIn("((s.byHarness||{})[skillsFilter]||0)", self.html)
         self.assertIn("(b.n-a.n)||(b.calls-a.calls)||(b.cost-a.cost)||a.name.localeCompare(b.name)", self.html)
-        # an empty harness stays visible but unclickable, so 0 is information
-        self.assertIn('key!==skillsFilter&&!calls(key)?" disabled"', self.html)
+        # only a harness with nothing installed is disabled: 149 installed + 0 calls is clickable
+        self.assertIn('key!==skillsFilter&&!installed(key)?" disabled"', self.html)
         # the pill must describe the filtered list, not the whole inventory
         self.assertIn("`${rows.length} of ${all.length} skills`", self.html)
         self.assertIn('aria-pressed="${key===skillsFilter}"', self.html)
+
+    def test_summary_reports_installed_and_called_per_harness(self) -> None:
+        """The block's job: how much each harness has, and how much of it it uses."""
+        self.assertIn('${label} ${(per[k]||{}).installed||0} installed', self.html)
+        self.assertIn('${(per[k]||{}).called||0} called', self.html)
+        self.assertIn('d.perHarness', self.html)
         self.assertIn("no ${esc(label)} in the last 30 days", self.html)
 
     def test_each_block_states_its_own_refresh_cadence(self) -> None:
