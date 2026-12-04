@@ -708,7 +708,9 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn('id="skillsSum"', self.html)
         self.assertIn('$("skillsSum").dataset.tip=', self.html)
         self.assertIn("`${(meta.installed||0)-(meta.called||0)} with 0 calls`", self.html)
-        self.assertIn("model-off", self.html)
+        # a manual-only skill must say so: the model cannot pick it
+        self.assertIn(">manual only</span>", self.html)
+        self.assertIn("hidden from the model's ", self.html)
 
     def test_panel_states_its_window_and_data_source(self) -> None:
         """A call count without its range is unreadable, so the panel says it in
@@ -756,7 +758,9 @@ class SkillWiringTest(unittest.TestCase):
         # must not print a 0 it cannot know
         self.assertIn("forced by a typed command; automatic loads are not visible", self.html)
         # every row states both numbers and the rate behind them
-        self.assertIn("auto ${auto} · manual ${manual}", self.html)
+        self.assertIn("${label} ${auto} · manual ${manual}", self.html)
+        # a manual-only skill's non-forced calls are file reads, not the model choosing it
+        self.assertIn('const label=s.disabled?"read":"auto";', self.html)
         self.assertIn('${rate}% automatic — the model loaded it', self.html)
         # codex's automatic path leaves no record: say "not measurable", not 0
         self.assertIn("manual ${manual} · auto not measurable", self.html)

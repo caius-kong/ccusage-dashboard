@@ -522,7 +522,12 @@ function renderSkillRows(){
   $("skillsList").innerHTML=rows.map(s=>{
     const pct=((s.n||0)/max)*100;
     const tags=[
-      s.disabled?`<span class="pill" title="disable-model-invocation: true — kept out of the system prompt, only ever run by hand">model-off</span>`:"",
+      // disable-model-invocation: the skill is not in the model's skill list, so
+      // the model cannot pick it. Any "auto" count on such a row is the model
+      // reading the file for another reason (editing it), not the skill firing.
+      s.disabled?`<span class="pill" title="disable-model-invocation: true — hidden from the model's `
+        +`skill list, so only a typed command can load it. An automatic count here is the model `
+        +`reading the file for another reason, not the skill being selected">manual only</span>`:"",
     ].filter(Boolean).join(" ");
     // Where to find (or delete) it, plus its prompt metadata cost — secondary, so
     // it lives in the tooltip rather than on the row.
@@ -542,10 +547,17 @@ function renderSkillRows(){
     // codex reads a skill by running `cat` in its shell, which leaves no record:
     // its automatic count is not measurable, and printing 0 would be a lie.
     const measurable=skillsFilter!=="codex";
+    // A manual-only skill cannot be selected by the model, so its non-forced calls
+    // are reads of the file, not the skill firing: name them that way.
+    const label=s.disabled?"read":"auto";
+    const why=s.disabled
+      ? `${auto} of these were the model reading the file — it cannot select this skill; `
+        + `a typed command forced it ${manual}`
+      : `${rate}% automatic — the model loaded it ${auto} time${auto===1?"":"s"}, `
+        + `a typed command forced it ${manual}`;
     const aux=[
       measurable
-        ? `<span title="${rate}% automatic — the model loaded it ${auto} time${auto===1?"":"s"}, `
-          + `a typed command forced it ${manual}">auto ${auto} · manual ${manual}</span>`
+        ? `<span title="${why}">${label} ${auto} · manual ${manual}</span>`
         : `<span title="codex loads a skill by reading the file through its shell, which leaves no `
           + `record, so its automatic count cannot be measured">manual ${manual} · auto not measurable</span>`,
       others?`<span title="also loaded by another harness">also ${others}</span>`:"",
