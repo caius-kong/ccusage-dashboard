@@ -437,45 +437,50 @@ async function fetchSkills(){
   return d;
 }
 
-// Which harness the list is showing. "all" is the flat list, "never" the
-// pruning tail; a harness key keeps the skills that harness has installed,
-// ranked by its own call count, so "what does codex have, and what does it
-// actually use" is one click.
-let skillsData=null, skillsFilter="all";
+// The block is per harness: a tab is what that harness has installed, ranked by
+// its own call count, and `dead only` narrows it to the skills it never loaded —
+// the deletion candidates. There is no merged view: the union hides exactly the
+// thing this panel exists to show.
+let skillsData=null, skillsFilter="pi", skillsDeadOnly=false;
 const SKILL_TABS=[["pi","pi"],["codex","codex"],["claude","claude code"]];
 
 function skillRows(){
   const all=(skillsData&&skillsData.skills)||[];
-  const rows=all.map(s=>({...s, n: skillsFilter==="all"||skillsFilter==="never"
-    ? (s.calls||0) : ((s.byHarness||{})[skillsFilter]||0)}));
-  const keep=rows.filter(s=>skillsFilter==="all" ? true
-    : skillsFilter==="never" ? !s.calls
-    : (s.harnesses||[]).includes(skillsFilter));
-  // The active view's own count leads, then the total, then what it costs.
+  const rows=all.map(s=>({...s, n:(s.byHarness||{})[skillsFilter]||0}));
+  // `dead only` is per harness: a skill pi uses heavily is still dead to codex.
+  const keep=rows.filter(s=>(s.harnesses||[]).includes(skillsFilter)
+    && (!skillsDeadOnly || !s.n));
+  // The harness's own count leads, then the all-harness total, then what the
+  // skill costs the prompt.
   return keep.sort((a,b)=>(b.n-a.n)||(b.calls-a.calls)||(b.cost-a.cost)||a.name.localeCompare(b.name));
 }
 
 function renderSkillChips(){
-  const all=(skillsData&&skillsData.skills)||[];
   const per=(skillsData&&skillsData.perHarness)||{};
   const installed=k=>(per[k]||{}).installed||0;
-  const tabs=[["all",`all · ${all.length} skills`],
-    ...SKILL_TABS.map(([k,label])=>[k,`${label} · ${installed(k)} skills`]),
-    ["never",`never called · ${all.filter(s=>!s.calls).length} skills`]];
-  $("skillsChips").innerHTML=tabs.map(([key,text])=>{
-    const on=key===skillsFilter?" on":"";
-    const off=key!=="all"&&key!=="never"&&key!==skillsFilter&&!installed(key)?" disabled":"";
+  const chips=SKILL_TABS.map(([key,label])=>{
     const meta=per[key]||{};
-    const tip=key==="all"||key==="never"?""
-      :` title="${installed(key)} installed for ${escAttr(key)}, ${meta.called||0} of them called (${meta.calls||0} calls)"`;
-    return `<button class="chip${on}${off}" data-skill-tab="${key}" aria-pressed="${key===skillsFilter}"${tip}>${esc(text)}</button>`;
-  }).join("");
+    const on=key===skillsFilter?" on":"";
+    const tip=` title="${installed(key)} installed for ${escAttr(key)}, `
+      +`${meta.called||0} of them called (${meta.calls||0} calls)"`;
+    return `<button class="chip${on}" data-skill-tab="${key}" aria-pressed="${key===skillsFilter}"${tip}>`
+      +`${esc(label)} · ${installed(key)} skills</button>`;
+  });
+  const meta=per[skillsFilter]||{};
+  const dead=installed(skillsFilter)-(meta.called||0);
+  chips.push(`<button class="chip dead${skillsDeadOnly?" on":""}" data-skill-dead="1" `
+    +`aria-pressed="${skillsDeadOnly}" title="skills this harness never loaded — the ones to prune">`
+    +`dead only · ${dead}</button>`);
+  $("skillsChips").innerHTML=chips.join("");
   $("skillsChips").querySelectorAll("[data-skill-tab]").forEach(b=>{
     b.addEventListener("click",()=>{
-      if(b.disabled)return;
       skillsFilter=b.dataset.skillTab;
       renderSkillChips(); renderSkillRows();
     });
+  });
+  $("skillsChips").querySelector('[data-skill-dead]').addEventListener("click",()=>{
+    skillsDeadOnly=!skillsDeadOnly;
+    renderSkillChips(); renderSkillRows();
   });
 }
 
@@ -484,18 +489,18 @@ function renderSkillRows(){
   const rows=skillRows();
   // Same shape as the sessions block: the pill counts what the list shows, and
   // names the total when a tab is hiding most of it.
-  $("skillsRange").textContent=skillsFilter==="all"||!all.length
+  $("skillsRange").textContent=!all.length
     ? `${all.length} skills` : `${rows.length} of ${all.length} skills`;
   // Same scope for the zero-call total: on the codex tab it counts codex's dead
   // skills, not every harness's.
-  const zero=rows.filter(r=>!r.n).length;
-  $("skillsSum").textContent=`${zero} with 0 calls`;
+  const meta=((skillsData&&skillsData.perHarness)||{})[skillsFilter]||{};
+  $("skillsSum").textContent=`${(meta.installed||0)-(meta.called||0)} with 0 calls`;
   if(!all.length){
     $("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';
     return;
   }
   if(!rows.length){
-    const label=skillsFilter==="never"?"skill with no call"
+    const label=skillsDeadOnly?`dead skill for ${skillsFilter}`
       :`skill installed for ${skillsFilter}`;
     $("skillsList").innerHTML=`<div class="empty">no ${esc(label)} in the last 30 days</div>`;
     return;
@@ -510,15 +515,16 @@ function renderSkillRows(){
     // it lives in the tooltip rather than on the row.
     const where=[s.source, s.path, s.disabled?`${s.cost} chars (not injected)`:`${s.cost} chars`]
       .filter(Boolean).join(" · ");
-    // Harnesses that loaded it, busiest first — the "who calls this" answer. On a
-    // harness tab the right-hand count already is that harness's number, so the
-    // breakdown would only repeat it.
-    const by=skillsFilter==="all" ? Object.entries(s.byHarness||{}).sort((a,b)=>b[1]-a[1])
-      .map(([k,v])=>`<span title="${escAttr(k)} loaded it ${v} time${v===1?"":"s"}">${esc(k)} ${v}</span>`)
-      .join('<span class="sep">·</span>') : "";
+    // A shared skill is also loaded by another harness; say so without repeating
+    // the number already on the right.
+    const others=Object.entries(s.byHarness||{}).filter(([k,v])=>k!==skillsFilter&&v)
+      .sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${esc(k)} ${v}`).join(" · ");
     const aux=[
-      by,
-      s.lastUsed?`<span title="last call ${escAttr(s.lastUsed)}">last ${esc(fmtWhen(s.lastUsed))}</span>`:`<span>never called</span>`,
+      others?`<span title="also loaded by another harness">also ${others}</span>`:"",
+      // `lastUsed` is global, so on a harness tab it would claim a date for a
+      // skill this harness never loaded.
+      s.n && s.lastUsed?`<span title="last call ${escAttr(s.lastUsed)}">last ${esc(fmtWhen(s.lastUsed))}</span>`
+        :`<span>never called${s.calls?" by "+esc(skillsFilter):""}</span>`,
     ].filter(Boolean).join('<span class="sep">·</span>');
     const right=s.n?`${s.n} call${s.n===1?"":"s"}`:"0 calls";
     return `<div class="row${s.n?"":" idle"}"><div class="row-top"><span class="name" title="${escAttr(where)}">${esc(s.name)} ${tags}</span><span class="cost">${right}</span></div>
@@ -531,7 +537,9 @@ function renderSkills(d){
   skillsData=d;
   // The cost totals stay in the tooltip: they are the pruning signal, but the
   // block's headline should read as call statistics, not as a cost report.
-  $("skillsSum").title=`never-called skills: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
+  // Global scope on purpose: the tab's number is per harness, but the cost of the
+  // skills nobody calls is one number, so the label says so.
+  $("skillsSum").title=`skills no harness called: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
   // What the block is, over which window, from what it is counted. Stated in
   // the panel, above the empty-state return, so it is always on screen.
   const per=d.perHarness||{};
