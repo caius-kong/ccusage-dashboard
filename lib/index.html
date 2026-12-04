@@ -438,49 +438,41 @@ async function fetchSkills(){
 }
 
 // The block is per harness: a tab is what that harness has installed, ranked by
-// its own call count, and `dead only` narrows it to the skills it never loaded —
-// the deletion candidates. There is no merged view: the union hides exactly the
-// thing this panel exists to show.
-let skillsData=null, skillsFilter="pi", skillsDeadOnly=false;
+// its own call count, so the 0-call tail of each tab is the deletion list. There
+// is no merged view: the union hides exactly the thing this panel exists to show.
+let skillsData=null, skillsFilter="pi";
 const SKILL_TABS=[["pi","pi"],["codex","codex"],["claude","claude code"]];
 
 function skillRows(){
   const all=(skillsData&&skillsData.skills)||[];
   const rows=all.map(s=>({...s, n:(s.byHarness||{})[skillsFilter]||0}));
-  // `dead only` is per harness: a skill pi uses heavily is still dead to codex.
-  const keep=rows.filter(s=>(s.harnesses||[]).includes(skillsFilter)
-    && (!skillsDeadOnly || !s.n));
-  // The harness's own count leads, then the all-harness total, then what the
-  // skill costs the prompt.
-  return keep.sort((a,b)=>(b.n-a.n)||(b.calls-a.calls)||(b.cost-a.cost)||a.name.localeCompare(b.name));
+  const keep=rows.filter(s=>(s.harnesses||[]).includes(skillsFilter));
+  // The harness's own count leads. Inside the never-called tail the skills that
+  // nothing anywhere calls come first, priciest first: those are the deletions.
+  return keep.sort((a,b)=>(b.n-a.n)||(a.calls-b.calls)||(b.cost-a.cost)||a.name.localeCompare(b.name));
 }
 
 function renderSkillChips(){
   const per=(skillsData&&skillsData.perHarness)||{};
   const installed=k=>(per[k]||{}).installed||0;
-  const chips=SKILL_TABS.map(([key,label])=>{
+  // Where the number comes from: 98 for pi is the shared tree plus pi's own plus
+  // the package skills, and saying so stops "why not 91?".
+  const roots=k=>Object.entries((per[k]||{}).roots||{})
+    .sort((a,b)=>b[1]-a[1]).map(([source,n])=>`${n} ${source}`).join(" + ");
+  $("skillsChips").innerHTML=SKILL_TABS.map(([key,label])=>{
     const meta=per[key]||{};
     const on=key===skillsFilter?" on":"";
-    const tip=` title="${installed(key)} installed for ${escAttr(key)}, `
-      +`${meta.called||0} of them called (${meta.calls||0} calls)"`;
+    const from=roots(key);
+    const tip=` title="${installed(key)} installed for ${escAttr(key)}${from?` (${from})`:""}, `
+      +`${meta.called||0} called, ${meta.calls||0} calls"`;
     return `<button class="chip${on}" data-skill-tab="${key}" aria-pressed="${key===skillsFilter}"${tip}>`
       +`${esc(label)} · ${installed(key)} skills</button>`;
-  });
-  const meta=per[skillsFilter]||{};
-  const dead=installed(skillsFilter)-(meta.called||0);
-  chips.push(`<button class="chip dead${skillsDeadOnly?" on":""}" data-skill-dead="1" `
-    +`aria-pressed="${skillsDeadOnly}" title="skills this harness never loaded — the ones to prune">`
-    +`dead only · ${dead}</button>`);
-  $("skillsChips").innerHTML=chips.join("");
+  }).join("");
   $("skillsChips").querySelectorAll("[data-skill-tab]").forEach(b=>{
     b.addEventListener("click",()=>{
       skillsFilter=b.dataset.skillTab;
       renderSkillChips(); renderSkillRows();
     });
-  });
-  $("skillsChips").querySelector('[data-skill-dead]').addEventListener("click",()=>{
-    skillsDeadOnly=!skillsDeadOnly;
-    renderSkillChips(); renderSkillRows();
   });
 }
 
@@ -496,13 +488,11 @@ function renderSkillRows(){
   const meta=((skillsData&&skillsData.perHarness)||{})[skillsFilter]||{};
   $("skillsSum").textContent=`${(meta.installed||0)-(meta.called||0)} with 0 calls`;
   if(!all.length){
-    $("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';
+    $("skillsList").innerHTML='<div class="empty">no skill installed</div>';
     return;
   }
   if(!rows.length){
-    const label=skillsDeadOnly?`dead skill for ${skillsFilter}`
-      :`skill installed for ${skillsFilter}`;
-    $("skillsList").innerHTML=`<div class="empty">no ${esc(label)} in the last 30 days</div>`;
+    $("skillsList").innerHTML=`<div class="empty">no skill installed for ${esc(skillsFilter)}</div>`;
     return;
   }
   const max=Math.max(...rows.map(s=>s.n||0),1);
@@ -513,7 +503,8 @@ function renderSkillRows(){
     ].filter(Boolean).join(" ");
     // Where to find (or delete) it, plus its prompt metadata cost — secondary, so
     // it lives in the tooltip rather than on the row.
-    const where=[s.source, s.path, s.disabled?`${s.cost} chars (not injected)`:`${s.cost} chars`]
+    const mine=(s.copies||{})[skillsFilter]||{source:s.source, path:s.path};
+    const where=[mine.source, mine.path, s.disabled?`${s.cost} chars (not injected)`:`${s.cost} chars`]
       .filter(Boolean).join(" · ");
     // A shared skill is also loaded by another harness; say so without repeating
     // the number already on the right.

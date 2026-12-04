@@ -844,6 +844,7 @@ _SKILL_CONTAINERS = [
     ("agents", ".agents/skills"),
     ("claude", ".claude/skills"),
     ("codex", ".codex/skills"),
+    ("codex", ".codex/skills/.system"),
     ("npm", ".pi/agent/npm/node_modules/*/skills"),
     ("npm", ".pi/agent/npm/node_modules/*/*/skills"),
     ("git", ".pi/agent/git/*/*/*/skills"),
@@ -989,19 +990,26 @@ def installed_skills(project_cwds=(), containers=None) -> dict:
                 cost = len(name) + len(desc)
                 harnesses = list(_SOURCE_HARNESSES.get(source, ("pi",)))
                 prev = found.get(name)
+                shown = {"source": source, "path": _short_path(skill_md, home)}
+                copies = dict(prev["copies"]) if prev is not None else {}
+                for harness in harnesses:
+                    # first root wins per harness: the copy that harness actually reads
+                    copies.setdefault(harness, dict(shown))
                 if prev is not None:
                     for harness in harnesses:
                         if harness not in prev["harnesses"]:
                             prev["harnesses"].append(harness)
                     if prev["cost"] >= cost:
+                        prev["copies"] = copies  # cheaper copy loses, its paths are kept
                         continue  # same skill installed twice: keep the pricier copy
                     harnesses = prev["harnesses"]  # the pricier copy wins, the union stays
                 found[name] = {
                     "name": name,
-                    "path": _short_path(skill_md, home),
+                    "path": shown["path"],
                     "source": source,
                     "cost": cost,
                     "harnesses": harnesses,
+                    "copies": copies,
                     "disabled": str(fm.get("disable-model-invocation", "")).strip().lower() == "true",
                 }
     return found
@@ -1237,7 +1245,8 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
         row.update(
             {"installed": True, "cost": info["cost"], "disabled": info["disabled"],
              "source": info["source"], "path": info["path"],
-             "harnesses": list(info.get("harnesses") or [])}
+             "harnesses": list(info.get("harnesses") or []),
+             "copies": dict(info.get("copies") or {})}
         )
         merged.append(row)
     # Calls first, then cost: the never-called tail is ordered by what it costs the
@@ -1247,11 +1256,17 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
     # What each harness has and what it actually used. A call is attributed to the
     # harness whose session made it, so a harness can call a skill another harness
     # owns; "called" therefore counts the intersection with what it has installed.
-    per_harness = {name: {"installed": 0, "called": 0, "calls": 0} for name in HARNESSES}
+    per_harness = {name: {"installed": 0, "called": 0, "calls": 0, "roots": {}}
+                   for name in HARNESSES}
     for row in merged:
         for harness in row["harnesses"]:
-            stats_h = per_harness.setdefault(harness, {"installed": 0, "called": 0, "calls": 0})
+            stats_h = per_harness.setdefault(
+                harness, {"installed": 0, "called": 0, "calls": 0, "roots": {}})
             stats_h["installed"] += 1
+            # Which of this harness's own roots the skill comes from, so the chip
+            # can explain "98" instead of leaving the reader to guess.
+            root = (row["copies"].get(harness) or {}).get("source") or row["source"]
+            stats_h["roots"][root] = stats_h["roots"].get(root, 0) + 1
             calls_h = row["byHarness"].get(harness, 0)
             stats_h["calls"] += calls_h
             if calls_h:

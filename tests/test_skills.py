@@ -475,10 +475,15 @@ class SkillInventoryTest(unittest.TestCase):
             30, roots=[("pi", self.tmp)], now=NOW,
             containers=[("agents", str(self.skills_dir))],
         )
-        self.assertEqual(data["perHarness"]["pi"], {"installed": 2, "called": 1, "calls": 1})
+        pi = data["perHarness"]["pi"]
+        self.assertEqual((pi["installed"], pi["called"], pi["calls"]), (2, 1, 1))
+        # the chip explains where the count comes from, per harness
+        self.assertEqual(pi["roots"], {"agents": 2})
         # the agents root belongs to codex too, even though no codex session ran here
-        self.assertEqual(data["perHarness"]["codex"], {"installed": 2, "called": 0, "calls": 0})
-        self.assertEqual(data["perHarness"]["claude"], {"installed": 0, "called": 0, "calls": 0})
+        codex = data["perHarness"]["codex"]
+        self.assertEqual((codex["installed"], codex["called"], codex["calls"]), (2, 0, 0))
+        self.assertEqual(codex["roots"], {"agents": 2})
+        self.assertEqual(data["perHarness"]["claude"]["installed"], 0)
         self.assertEqual(sorted(data["skills"][0]["harnesses"]), ["codex", "pi"])
 
     def test_a_pricier_duplicate_keeps_the_other_roots_ownership(self) -> None:
@@ -492,6 +497,11 @@ class SkillInventoryTest(unittest.TestCase):
         inv = server.installed_skills(containers=[("agents", str(shared)), ("claude", str(claude))])
         self.assertEqual(sorted(inv["caveman"]["harnesses"]), ["claude", "codex", "pi"])
         self.assertIn("/claude/", inv["caveman"]["path"])  # the pricier copy is the one shown
+        # ...but each harness keeps the copy IT reads, or the row tooltip sends you
+        # to a file whose deletion would not remove the skill
+        self.assertEqual(inv["caveman"]["copies"]["claude"]["source"], "claude")
+        self.assertEqual(inv["caveman"]["copies"]["pi"]["source"], "agents")
+        self.assertEqual(inv["caveman"]["copies"]["codex"]["source"], "agents")
         self.assertEqual(inv["caveman"]["cost"], len("caveman") + len("a much longer description"))
 
     def test_usage_joins_onto_the_inventory_row(self) -> None:
@@ -661,7 +671,7 @@ class SkillWiringTest(unittest.TestCase):
 
     def test_panel_has_an_empty_state(self) -> None:
         self.assertIn('id="skillsList"', self.html)
-        self.assertIn("no skill installed or loaded in the last 30 days", self.html)
+        self.assertIn("no skill installed", self.html)
 
     def test_panel_shows_the_pruning_summary(self) -> None:
         """The header counts the rows it lists and totals the zero-use tail."""
@@ -694,20 +704,27 @@ class SkillWiringTest(unittest.TestCase):
         # the tab count is the installed count, and the row number is that harness's calls
         self.assertIn("${esc(label)} · ${installed(key)} skills", self.html)
         self.assertIn("(s.byHarness||{})[skillsFilter]||0", self.html)
-        self.assertIn("(b.n-a.n)||(b.calls-a.calls)||(b.cost-a.cost)||a.name.localeCompare(b.name)", self.html)
+        self.assertIn("(b.n-a.n)||(a.calls-b.calls)||(b.cost-a.cost)||a.name.localeCompare(b.name)", self.html)
         # the union view is gone on purpose: it hides which harness owns what
         self.assertNotIn('["all",', self.html)
         self.assertIn('skillsFilter="pi"', self.html)
         # the pill must describe the filtered list, not the whole inventory
         self.assertIn("`${rows.length} of ${all.length} skills`", self.html)
         self.assertIn('aria-pressed="${key===skillsFilter}"', self.html)
+        # the chip explains where its number comes from (pi 98, not the 91 personal dirs)
+        self.assertIn("${from?` (${from})`:\"\"}", self.html)
+        self.assertIn("Object.entries((per[k]||{}).roots||{})", self.html)
+        # the tooltip points at the copy this harness reads, not another's
+        self.assertIn("const mine=(s.copies||{})[skillsFilter]||{source:s.source, path:s.path};", self.html)
+        self.assertIn("no skill installed for ${esc(skillsFilter)}", self.html)
+        self.assertIn('no skill installed</div>', self.html)
 
-    def test_dead_only_narrows_a_harness_to_what_it_never_loaded(self) -> None:
-        """The panel exists to find the skills worth deleting."""
-        self.assertIn('data-skill-dead="1"', self.html)
-        self.assertIn("skillsDeadOnly?`dead skill for ${skillsFilter}`", self.html)
-        self.assertIn("(!skillsDeadOnly || !s.n)", self.html)
-        self.assertIn("dead only · ${dead}", self.html)
+    def test_the_dead_tail_is_the_list_itself(self) -> None:
+        """No extra filter: every installed skill is listed, the 0-call ones last,
+        and the header total already says how many there are."""
+        self.assertNotIn("data-skill-dead", self.html)
+        self.assertNotIn("skillsDeadOnly", self.html)
+        self.assertIn("const keep=rows.filter(s=>(s.harnesses||[]).includes(skillsFilter));", self.html)
         # a harness tab must not print a global "last" date on a row it never loaded
         self.assertIn('s.n && s.lastUsed?`<span title="last call', self.html)
 
@@ -716,7 +733,8 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn('${label} ${(per[k]||{}).installed||0} installed', self.html)
         self.assertIn('${(per[k]||{}).called||0} called', self.html)
         self.assertIn('d.perHarness', self.html)
-        self.assertIn("no ${esc(label)} in the last 30 days", self.html)
+        self.assertIn("no skill installed for ${esc(skillsFilter)}", self.html)
+        self.assertIn('no skill installed</div>', self.html)
 
     def test_each_block_states_its_own_refresh_cadence(self) -> None:
         """One "auto-refresh 60s" hint would misrepresent the hourly skills scan."""
