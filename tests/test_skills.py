@@ -559,11 +559,18 @@ class SkillWiringTest(unittest.TestCase):
         """The header counts the rows it lists and totals the zero-use tail."""
         self.assertIn('id="skillsRange"', self.html)
         self.assertIn("`${list.length} skills`", self.html)
-        self.assertIn("last 30 days · ${installed} installed, ${list.length} in the logs", self.html)
-        self.assertNotIn("last 30 days</span>", self.html)  # the window is a tooltip now
+        self.assertIn("${installed} installed, ${list.length} seen in the logs", self.html)
         self.assertIn('id="skillsSum"', self.html)
         self.assertIn("with 0 calls", self.html)
         self.assertIn("model-off", self.html)
+
+    def test_panel_states_its_window_and_that_it_counts_calls(self) -> None:
+        """A call count without its range is unreadable, so the window is always
+        reachable — a "?" marker on the title, not only the row tooltips."""
+        self.assertIn('id="skillsHelp"', self.html)
+        self.assertIn("Last 30 days skill call statistics", self.html)
+        self.assertIn("instructions were loaded", self.html)
+        self.assertIn("Refreshed ${fmtEvery(SKILLS_MS)}", self.html)
 
     def test_each_block_states_its_own_refresh_cadence(self) -> None:
         """One "auto-refresh 60s" hint would misrepresent the hourly skills scan."""

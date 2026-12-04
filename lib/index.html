@@ -57,6 +57,11 @@
   .empty{color:var(--muted);padding:18px 0;text-align:center}
   .err{color:var(--red)}
   .pill{background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:1px 8px;font-size:11px;color:var(--muted);margin-left:6px}
+  /* "?" marker: the window and what is being counted must be reachable without
+     spending a line of the panel on it. */
+  .q{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;margin-left:5px;
+     border:1px solid var(--border);border-radius:50%;font-size:10px;font-weight:600;color:var(--muted);
+     cursor:help;vertical-align:1px}
   .upd-btn{background:transparent;border:1px solid var(--border);border-radius:999px;padding:2px 11px;font-size:11px;color:var(--muted);cursor:pointer;font-family:inherit;transition:border-color .15s,color .15s}
   .upd-btn:hover{border-color:var(--accent);color:var(--text)}
   .upd-btn:disabled{opacity:.55;cursor:default}
@@ -156,7 +161,8 @@
 </div>
 
 <div class="panel" id="skillsPanel">
-  <h2>Skills <span class="pill" id="skillsRange"></span>
+  <h2><span>Skills <span class="q" id="skillsHelp" tabindex="0" title="Last 30 days skill call statistics">?</span></span>
+    <span class="pill" id="skillsRange"></span>
     <span class="tot" id="skillsSum" style="margin-left:8px"></span>
   </h2>
   <div id="skillsList"><div class="empty">loading…</div></div>
@@ -433,10 +439,14 @@ function renderSkills(d){
   // block's headline should read as call statistics, not as a cost report.
   $("skillsSum").title=`never-called skills: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
   // Same shape as the sessions block: the pill counts what the list shows, and
-  // the window plus its cadence live in the tooltip instead of taking a line.
+  // the window plus what is counted live in the "?" tooltip beside the title.
   $("skillsRange").textContent=`${list.length} skills`;
-  $("skillsRange").title=`last 30 days · ${installed} installed, ${list.length} in the logs · `
-    +`${fmtEvery(SKILLS_MS)} · ${d.sessionsScanned||0} session files scanned`;
+  $("skillsRange").title=`${installed} installed, ${list.length} seen in the logs`;
+  // The window is not optional: a call count without its range is unreadable.
+  $("skillsHelp").title=`Last 30 days skill call statistics — how many times each skill's `
+    +`instructions were loaded. ${installed} installed, ${list.length} seen in the logs, `
+    +`${unused} with 0 calls. Refreshed ${fmtEvery(SKILLS_MS)} from `
+    +`${d.sessionsScanned||0} session files.`;
   if(!list.length){$("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';return;}
   const max=Math.max(...list.map(s=>s.calls||0),1);
   $("skillsList").innerHTML=list.map(s=>{
