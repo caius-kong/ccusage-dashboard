@@ -66,14 +66,23 @@ class SkillScanTest(unittest.TestCase):
         return path
 
     def _scan(self, days: int = 30, roots=None, containers=None) -> dict:
-        # containers=[] by default: these tests are about the log side, so the real
-        # installed-skill trees must never leak into the expected counts.
+        # A fixture container by default: these tests are about the log side, and
+        # the real installed-skill trees must never leak into the expected counts.
+        # Rows are installed skills only, so a test that expects a row installs it.
         return server.scan_skill_usage(
             days,
             roots=roots if roots is not None else [("pi", self.tmp)],
             now=NOW,
-            containers=[] if containers is None else containers,
+            containers=[("agents", str(Path(self.tmp) / "installed"))]
+            if containers is None else containers,
         )
+
+    def _install(self, *names: str) -> None:
+        """Install skills into the fixture root the default _scan() reads."""
+        for name in names:
+            path = Path(self.tmp) / "installed" / name / "SKILL.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"---\nname: {name}\ndescription: fixture\n---\n\nbody\n", encoding="utf-8")
 
     def _skill(self, rel: str, frontmatter: str) -> Path:
         path = Path(self.tmp) / rel / "SKILL.md"
@@ -90,6 +99,7 @@ class SkillScanTest(unittest.TestCase):
     # --- what counts as a call ----------------------------------------------
     def test_pi_injected_skill_block_counts_as_a_call(self) -> None:
         """pi injects a loaded skill as a user message; that is the primary count."""
+        self._install("skill-gate")
         self._write(
             "proj/a.jsonl",
             [
@@ -103,6 +113,7 @@ class SkillScanTest(unittest.TestCase):
 
     def test_typed_command_and_its_injection_are_one_call(self) -> None:
         """pi writes `/skill:X` and the injection block it produces as two records."""
+        self._install("grilling")
         self._write(
             "proj/b.jsonl",
             [{"type": "message", "timestamp": FRESH,
@@ -117,14 +128,16 @@ class SkillScanTest(unittest.TestCase):
 
     def test_command_that_loaded_nothing_is_not_a_call(self) -> None:
         """`/skill:X` for a skill that never resolved put no instructions in context."""
+        self._install("ghost")
         self._write(
             "proj/b2.jsonl",
             [{"type": "message", "timestamp": FRESH,
               "message": {"role": "user", "content": "/skill:ghost do something"}}],
         )
-        self.assertEqual(self._scan()["total"], 0)
+        self.assertEqual(self._row(self._scan(), "ghost")["calls"], 0)
 
     def test_reading_a_skill_file_counts_as_a_call(self) -> None:
+        self._install("ponytail")
         self._write(
             "proj/c.jsonl",
             [{"type": "message", "timestamp": FRESH,
@@ -137,6 +150,7 @@ class SkillScanTest(unittest.TestCase):
 
     def test_injection_then_read_of_the_same_skill_in_one_turn_is_one_call(self) -> None:
         """pi injects the skill, then the model also reads its file — one call."""
+        self._install("skill-gate")
         self._write(
             "proj/pi-turn.jsonl",
             [load("skill-gate"),
@@ -149,6 +163,7 @@ class SkillScanTest(unittest.TestCase):
 
     def test_a_different_skill_read_in_the_same_turn_still_counts(self) -> None:
         """A preflight read of another skill is its own call, not part of the first."""
+        self._install("skill-gate", "skill-creator")
         self._write(
             "proj/pi-preflight.jsonl",
             [load("skill-gate"),
@@ -163,6 +178,7 @@ class SkillScanTest(unittest.TestCase):
 
     def test_a_later_invocation_counts_again(self) -> None:
         """Only records seconds apart are one turn; a later call is a second call."""
+        self._install("herdr")
         first, later = iso(NOW - DAY), iso(NOW - DAY + 600)
         self._write(
             "proj/pi-two-turns.jsonl",
@@ -174,6 +190,7 @@ class SkillScanTest(unittest.TestCase):
         self.assertEqual(self._row(self._scan(), "herdr")["calls"], 2)
 
     def test_two_reads_of_the_same_skill_seconds_apart_are_one_call(self) -> None:
+        self._install("herdr")
         self._write(
             "proj/pi-same-turn.jsonl",
             [{"type": "message", "timestamp": iso(NOW - DAY),
@@ -187,6 +204,7 @@ class SkillScanTest(unittest.TestCase):
 
     def test_claude_read_and_skill_tool_shapes_are_understood(self) -> None:
         """claude nests tool calls as tool_use/input and names the Skill tool."""
+        self._install("cloudtrans", "herdr")
         self._write(
             "p/d.jsonl",
             [
@@ -202,6 +220,7 @@ class SkillScanTest(unittest.TestCase):
 
     def test_claude_base_directory_injection_counts_as_a_call(self) -> None:
         """claude names the skill by directory, in a record with no SKILL.md in it."""
+        self._install("cloudtrans")
         self._write(
             "p/claude-skill.jsonl",
             [{"type": "user", "timestamp": FRESH,
@@ -213,6 +232,7 @@ class SkillScanTest(unittest.TestCase):
         self.assertEqual((row["calls"], row["byHarness"]), (1, {"claude": 1}))
 
     def test_skill_tool_and_read_of_the_same_skill_in_one_message_is_one_call(self) -> None:
+        self._install("herdr")
         self._write(
             "p/one-message.jsonl",
             [{"type": "assistant", "timestamp": FRESH,
@@ -225,6 +245,7 @@ class SkillScanTest(unittest.TestCase):
 
     def test_codex_skill_block_shape_is_understood(self) -> None:
         """codex injects `<skill>\n<name>X</name>\n<path>...</path>`, not the attribute form."""
+        self._install("cloudtrans")
         self._write(
             "2027/01/10/rollout-x.jsonl",
             [{"type": "response_item", "timestamp": FRESH,
@@ -237,46 +258,65 @@ class SkillScanTest(unittest.TestCase):
 
     def test_codex_assistant_message_text_is_not_counted(self) -> None:
         """codex nests messages like pi, so its role gate must hold too."""
+        self._install("cloudtrans", "grilling")
         self._write(
             "2027/01/10/rollout-y.jsonl",
             [{"type": "response_item", "timestamp": FRESH,
               "payload": {"type": "message", "role": "assistant", "content": [
                   {"type": "output_text", "text": '<skill name="cloudtrans" location="/s/x/SKILL.md"> /skill:grilling'}]}}],
         )
-        self.assertEqual(self._scan(roots=[("codex", self.tmp)])["total"], 0)
+        data = self._scan(roots=[("codex", self.tmp)])
+        self.assertEqual([(r["name"], r["calls"]) for r in data["skills"]],
+                         [("cloudtrans", 0), ("grilling", 0)])
 
     # --- the two inflation traps ------------------------------------------
     def test_injection_block_inside_a_tool_result_is_not_a_load(self) -> None:
         """Tool results carry file contents and this repo's own source code."""
+        self._install("skill-gate")
         self._write(
             "proj/e.jsonl",
             [{"type": "message", "timestamp": FRESH,
               "message": {"role": "toolResult", "content": [
                   {"type": "text", "text": 'skillBlock = `<skill name="skill-gate" location=".../SKILL.md">`'}]}}],
         )
-        self.assertEqual(self._scan()["total"], 0)
+        self.assertEqual(self._row(self._scan(), "skill-gate")["calls"], 0)
 
     def test_slash_command_in_assistant_prose_is_not_a_command(self) -> None:
+        self._install("grilling")
         self._write(
             "proj/f.jsonl",
             [{"type": "message", "timestamp": FRESH,
               "message": {"role": "assistant", "content": [
-                  {"type": "text", "text": "run /skill:grilling /skill:grilling to check"}]}}],
+                  {"type": "text", "text": "run /skill:grilling /skill:grilling to check "
+                                            "~/.agents/skills/grilling/SKILL.md"}]}}],
         )
-        self.assertEqual(self._scan()["total"], 0)
+        self.assertEqual(self._row(self._scan(), "grilling")["calls"], 0)
 
     def test_a_listed_but_never_loaded_skill_is_not_counted(self) -> None:
         """The system-prompt listing uses <skill><name>, not the load block."""
+        self._install("grilling")
         self._write(
             "proj/g.jsonl",
             [{"type": "message", "timestamp": FRESH,
               "message": {"role": "user", "content": [
                   {"type": "text", "text": "<skills><skill><name>grilling</name></skill></skills>"}]}}],
         )
-        self.assertEqual(self._scan()["total"], 0)
+        self.assertEqual(self._row(self._scan(), "grilling")["calls"], 0)
+
+    def test_prose_quoting_the_injection_format_is_not_a_call(self) -> None:
+        """Only a real injection carries location=; a quoted example does not."""
+        self._install("grilling")
+        self._write(
+            "proj/quote.jsonl",
+            [{"type": "message", "timestamp": FRESH,
+              "message": {"role": "user", "content": [
+                  {"type": "text", "text": 'a doc quoting `<skill name="grilling">` with /s/x/SKILL.md'}]}}],
+        )
+        self.assertEqual(self._row(self._scan(), "grilling")["calls"], 0)
 
     # --- window + session counting ----------------------------------------
     def test_repeated_block_in_one_message_is_one_call(self) -> None:
+        self._install("herdr")
         self._write(
             "proj/h.jsonl",
             [{"type": "message", "timestamp": FRESH,
@@ -287,21 +327,19 @@ class SkillScanTest(unittest.TestCase):
         self.assertEqual(row["calls"], 1)
 
     def test_calls_are_counted_across_sessions(self) -> None:
+        self._install("herdr")
         for name in ("i", "j"):
             self._write(f"proj/{name}.jsonl", [load("herdr")])
         self.assertEqual(self._row(self._scan(), "herdr")["calls"], 2)
 
     def test_records_older_than_the_window_are_ignored(self) -> None:
         """A live session file can be touched today and still hold old records."""
-        self._write(
-            "proj/k.jsonl",
-            [{"type": "message", "timestamp": STALE,
-              "message": {"role": "user", "content": "/skill:grilling"}}],
-            age_days=1.0,
-        )
-        self.assertEqual(self._scan()["total"], 0)
+        self._install("grilling")
+        self._write("proj/k.jsonl", [load("grilling", STALE)], age_days=1.0)
+        self.assertEqual(self._row(self._scan(), "grilling")["calls"], 0)
 
     def test_files_outside_the_window_are_skipped(self) -> None:
+        self._install("grilling")
         self._write(
             "proj/old.jsonl",
             [{"type": "message", "timestamp": FRESH,
@@ -309,10 +347,11 @@ class SkillScanTest(unittest.TestCase):
             age_days=45.0,
         )
         data = self._scan()
-        self.assertEqual(data["total"], 0)
+        self.assertEqual(self._row(data, "grilling")["calls"], 0)
         self.assertEqual(data["sessionsScanned"], 0)
 
     def test_rows_are_ranked_by_calls(self) -> None:
+        self._install("rare", "common")
         self._write("proj/m.jsonl", [load("rare")])
         for n in ("n", "o"):
             self._write(f"proj/{n}.jsonl", [load("common")])
@@ -320,6 +359,7 @@ class SkillScanTest(unittest.TestCase):
         self.assertEqual(names, ["common", "rare"])
 
     def test_last_used_is_the_newest_record(self) -> None:
+        self._install("grilling")
         older, newer = iso(NOW - 5 * DAY), iso(NOW - 1 * DAY)
         self._write("proj/p.jsonl", [load("grilling", older), load("grilling", newer)])
         row = self._row(self._scan(), "grilling")
@@ -399,6 +439,33 @@ class SkillInventoryTest(unittest.TestCase):
         names = [r["name"] for r in self._scan()["skills"]]
         self.assertEqual(names, ["real-skill"])
 
+    def test_a_read_of_an_eval_snapshot_is_not_reported(self) -> None:
+        """Eval runs copy a skill to /tmp or a *-workspace/ tree and read it there."""
+        self._skill("real-skill", "kept")
+        self._session([{"type": "message", "timestamp": FRESH,
+                        "message": {"role": "assistant", "content": [
+                            {"type": "toolCall", "name": "read",
+                             "arguments": {"path": "/tmp/oghr-acceptance/skill-v1/SKILL.md"}}]}},
+                       {"type": "message", "timestamp": FRESH,
+                        "message": {"role": "assistant", "content": [
+                            {"type": "toolCall", "name": "read",
+                             "arguments": {"path": "/r/skill-gate-workspace/iteration-2/candidate/SKILL.md"}}]}}])
+        data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
+        self.assertEqual([r["name"] for r in data["skills"]], ["real-skill"])
+
+    def test_a_directory_name_folds_onto_the_frontmatter_name(self) -> None:
+        """computer-use/ with `name: orca-computer-use` is one skill, not a ghost row."""
+        path = self.skills_dir / "computer-use" / "SKILL.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("---\nname: orca-computer-use\ndescription: drives a GUI\n---\n\nbody\n",
+                        encoding="utf-8")
+        self._session([{"type": "message", "timestamp": FRESH,
+                        "message": {"role": "assistant", "content": [
+                            {"type": "toolCall", "name": "read",
+                             "arguments": {"path": "/Users/x/.agents/skills/computer-use/SKILL.md"}}]}}])
+        data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
+        self.assertEqual([(r["name"], r["calls"]) for r in data["skills"]], [("orca-computer-use", 1)])
+
     def test_usage_joins_onto_the_inventory_row(self) -> None:
         self._skill("grilling", "press the user on a plan")
         self._session([load("grilling")])
@@ -408,10 +475,11 @@ class SkillInventoryTest(unittest.TestCase):
             (1, {"pi": 1}, len("grilling") + len("press the user on a plan")),
         )
 
-    def test_log_only_skill_is_kept_and_marked_uninstalled(self) -> None:
+    def test_a_skill_that_is_not_installed_is_not_reported(self) -> None:
+        """The block reports installed skills; a log name with no file is not one."""
         self._session([load("deleted-skill")])
-        row = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"][0]
-        self.assertEqual((row["name"], row["installed"], row["cost"]), ("deleted-skill", False, 0))
+        data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
+        self.assertEqual((data["skills"], data["total"], data["installed"]), ([], 0, 0))
 
     def test_unused_rows_sink_and_are_ordered_by_cost(self) -> None:
         """Usage first, then cost: the pruning list starts with the priciest dead weight."""
@@ -444,8 +512,9 @@ class SkillInventoryTest(unittest.TestCase):
             encoding="utf-8",
         )
         os.utime(path, (NOW - DAY, NOW - DAY))
+        self._skill("survivor")
         self.assertEqual(
-            server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=[])["total"], 1
+            server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["total"], 1
         )
 
     def test_home_is_abbreviated_only_as_a_prefix(self) -> None:
@@ -459,6 +528,16 @@ class SkillInventoryTest(unittest.TestCase):
             pairs,
             [("project", "/repo/a/.pi/skills"), ("project", "/repo/a/.agents/skills"),
              ("project", "/repo/b/.pi/skills"), ("project", "/repo/b/.agents/skills")],
+        )
+
+    def test_eval_working_directories_do_not_contribute_skill_trees(self) -> None:
+        """Eval runs copy skills into /tmp and *-workspace/ snapshots: not inventory."""
+        pairs = server.project_skill_containers(
+            ["/tmp/eval-run", "/private/var/folders/x/T/probe", "/r/skill-gate-workspace",
+             "/r/skills/evals/fixture", "/repo/live"]
+        )
+        self.assertEqual(
+            pairs, [("project", "/repo/live/.pi/skills"), ("project", "/repo/live/.agents/skills")]
         )
 
     def test_session_cwd_is_read_from_each_harness_shape(self) -> None:
@@ -487,7 +566,7 @@ class SkillInventoryTest(unittest.TestCase):
                        load("local-skill")])
         data = server.scan_skill_usage(
             30, roots=[("pi", self.tmp)], now=NOW,
-            containers=server.project_skill_containers([str(repo)]),
+            containers=[("project", str(repo / ".agents" / "skills"))],
         )
         row = next(r for r in data["skills"] if r["name"] == "local-skill")
         self.assertEqual((row["installed"], row["source"], row["calls"]), (True, "project", 1))
@@ -559,7 +638,6 @@ class SkillWiringTest(unittest.TestCase):
         """The header counts the rows it lists and totals the zero-use tail."""
         self.assertIn('id="skillsRange"', self.html)
         self.assertIn("`${list.length} skills`", self.html)
-        self.assertIn("${installed} installed, ${list.length} seen in the logs", self.html)
         self.assertIn('id="skillsSum"', self.html)
         self.assertIn("with 0 calls", self.html)
         self.assertIn("model-off", self.html)

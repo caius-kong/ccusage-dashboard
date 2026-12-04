@@ -810,7 +810,8 @@ _SKILL_SOURCES = [
 _CALL_WINDOW = 120
 # Byte pre-filters: a line must carry one of these to be worth parsing at all.
 _SKILL_MARKERS = (b"SKILL.md", b"Base directory for this skill")
-_RE_SKILL_LOAD = re.compile(r'<skill name="([^"\\]+)"')
+# A real pi injection always carries location="..."; prose quoting the format does not.
+_RE_SKILL_LOAD = re.compile(r'<skill name="([^"\\]+)"\s+location=')
 _RE_SKILL_BLOCK = re.compile(r"<skill>\s*<name>([^<\s]+)</name>")
 _RE_SKILL_DIR = re.compile(r"Base directory for this skill:\s*(\S+)")
 _RE_SKILL_FILE = re.compile(r"([A-Za-z0-9._-]+)/SKILL\.md$")
@@ -840,11 +841,16 @@ _skills_lock = threading.Lock()
 _SKILL_CONTAINERS = [
     ("pi", ".pi/agent/skills"),
     ("agents", ".agents/skills"),
+    ("claude", ".claude/skills"),
+    ("codex", ".codex/skills"),
     ("npm", ".pi/agent/npm/node_modules/*/skills"),
     ("npm", ".pi/agent/npm/node_modules/*/*/skills"),
     ("git", ".pi/agent/git/*/*/*/skills"),
 ]
 _PROJECT_CONTAINERS = (".pi/skills", ".agents/skills")
+# A cwd is skipped when it is a scratch tree: eval runs copy skills into /tmp and
+# *-workspace/ snapshots, and those must not enter the inventory.
+_EVAL_PATH_MARKERS = ("/tmp/", "/var/folders/", "/private/var/", "-workspace/", "/evals/")
 _MAX_PROJECT_CWDS = 40  # bounds the inventory walk on a machine with many repos
 _FRONTMATTER_LIMIT = 8192
 
@@ -926,7 +932,8 @@ def _is_ignored(rel: str, patterns) -> bool:
 def project_skill_containers(cwds) -> list:
     """Project-level skill trees for the working directories seen in the logs."""
     out = []
-    for cwd in list(dict.fromkeys(c for c in cwds if c))[:_MAX_PROJECT_CWDS]:
+    live = [c for c in cwds if c and not any(m in c + "/" for m in _EVAL_PATH_MARKERS)]
+    for cwd in list(dict.fromkeys(live))[:_MAX_PROJECT_CWDS]:
         for rel in _PROJECT_CONTAINERS:
             # A repo path may contain glob metacharacters ([, *, ?); escape the cwd
             # half so such a repo still resolves instead of silently matching nothing.
@@ -1160,17 +1167,43 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
                     if name:
                         call(name, ts)
 
+    inv = installed_skills(cwds, containers=containers)
+    # A read names a skill by its directory, the inventory by its frontmatter
+    # name; where the two differ (computer-use/ vs name: orca-computer-use) the
+    # counts belong to the installed row, not to a second ghost row.
+    alias = {}
+    for name, info in inv.items():
+        dir_name = os.path.basename(os.path.dirname(info["path"]))
+        if dir_name == name:
+            continue
+        if alias.setdefault(dir_name, name) != name:
+            alias[dir_name] = ""  # two roots share a dir name: do not guess
+    for name in list(stats):
+        target = alias.get(name)
+        if name in inv or target is None:
+            continue
+        ghost = stats.pop(name)
+        row = stats.setdefault(target, {"calls": 0, "by": {}, "last": 0})
+        row["calls"] += ghost["calls"]
+        for harness, count in ghost["by"].items():
+            row["by"][harness] = row["by"].get(harness, 0) + count
+        row["last"] = max(row["last"], ghost["last"])
+    # What is left is a name that exists only as text in the logs: an eval
+    # snapshot copied under /tmp, a repo outside the scanned roots, or prose
+    # quoting the injection format. The panel reports installed skills, so these
+    # are dropped rather than listed as a second, unactionable class of row.
     rows = {
         name: {
             "name": name,
-            "calls": row["calls"],
-            "byHarness": row["by"],
-            "lastUsed": _iso(row["last"]),
+            "calls": stats[name]["calls"],
+            "byHarness": stats[name]["by"],
+            "lastUsed": _iso(stats[name]["last"]),
         }
-        for name, row in stats.items()
+        for name in stats
+        if name in inv
     }
     merged = []
-    for name, info in installed_skills(cwds, containers=containers).items():
+    for name, info in inv.items():
         row = rows.pop(name, None) or {
             "name": name,
             "calls": 0,
@@ -1182,20 +1215,17 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
              "source": info["source"], "path": info["path"]}
         )
         merged.append(row)
-    for row in rows.values():  # used, but not installed here (removed, or a subagent's own)
-        row.update({"installed": False, "cost": 0, "disabled": False, "source": "", "path": ""})
-        merged.append(row)
     # Calls first, then cost: the never-called tail is ordered by what it costs the
     # system prompt every turn, i.e. by what deleting it would buy back.
     merged.sort(key=lambda r: (-r["calls"], -r["cost"], r["name"]))
-    unused = [r for r in merged if r["installed"] and not r["calls"]]
+    unused = [r for r in merged if not r["calls"]]
     return {
         "days": days,
         "sessionsScanned": sessions_in_window,
         "total": len(merged),
-        "installed": sum(1 for r in merged if r["installed"]),
+        "installed": len(merged),
         "unused": len(unused),
-        "promptCost": sum(r["cost"] for r in merged if r["installed"] and not r["disabled"]),
+        "promptCost": sum(r["cost"] for r in merged if not r["disabled"]),
         "unusedCost": sum(r["cost"] for r in unused if not r["disabled"]),
         "skills": merged,
     }

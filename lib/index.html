@@ -431,14 +431,13 @@ async function fetchSkills(){
 
 function renderSkills(d){
   const list=d.skills||[];
-  const installed=d.installed||0, unused=d.unused||0;
+  const unused=d.unused||0;
   $("skillsSum").textContent=`${unused} with 0 calls`;
   // The cost totals stay in the tooltip: they are the pruning signal, but the
   // block's headline should read as call statistics, not as a cost report.
   $("skillsSum").title=`never-called skills: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
   // Same shape as the sessions block: the pill counts what the list shows.
   $("skillsRange").textContent=`${list.length} skills`;
-  $("skillsRange").title=`${installed} installed, ${list.length} seen in the logs`;
   // What the block is, over which window, from what it is counted. Stated in
   // the panel, above the empty-state return, so it is always on screen.
   $("skillsSummary").textContent=`Last 30 days skill call statistics, data from `
@@ -449,16 +448,11 @@ function renderSkills(d){
     const pct=((s.calls||0)/max)*100;
     const tags=[
       s.disabled?`<span class="pill" title="disable-model-invocation: true — kept out of the system prompt, only ever run by hand">model-off</span>`:"",
-      s.installed?"":`<span class="pill" title="seen in the session logs, not installed here (removed, or a subagent's own)">not installed</span>`,
     ].filter(Boolean).join(" ");
     // Where to find (or delete) it, plus its prompt metadata cost — secondary, so
-    // it lives in the tooltip rather than on the row. A log-only skill has no file
-    // here, so its "cost" is meaningless and is left out.
-    const where=[
-      s.installed?s.source:"seen in the session logs only",
-      s.path,
-      s.installed?(s.disabled?`${s.cost} chars (not injected)`:`${s.cost} chars`):"",
-    ].filter(Boolean).join(" · ");
+    // it lives in the tooltip rather than on the row.
+    const where=[s.source, s.path, s.disabled?`${s.cost} chars (not injected)`:`${s.cost} chars`]
+      .filter(Boolean).join(" · ");
     // Harnesses that loaded it, busiest first — the "who calls this" answer.
     const by=Object.entries(s.byHarness||{}).sort((a,b)=>b[1]-a[1])
       .map(([k,v])=>`<span title="${escAttr(k)} loaded it ${v} time${v===1?"":"s"}">${esc(k)} ${v}</span>`)
