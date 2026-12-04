@@ -334,7 +334,9 @@ class CacheTest(unittest.TestCase):
         """The server's refresh constant and the browser's default-view cadence must agree."""
         html = (Path(__file__).resolve().parent.parent / "lib" / "index.html").read_text(encoding="utf-8")
         self.assertIn(f"today:{server._REFRESH_INTERVAL * 1000}", html)
-        self.assertIn(f"auto-refresh {server._REFRESH_INTERVAL}s", html)
+        # the hint prints the live cadence instead of a hard-coded "60s"
+        self.assertIn('id="viewCad"', html)
+        self.assertIn('$("viewCad").textContent=fmtEvery(every)', html)
 
     def test_frontend_uses_per_view_cadence_and_does_not_poll_inactive_views(self) -> None:
         """The polling timer must be re-armed per active view, and slow views must
@@ -347,7 +349,8 @@ class CacheTest(unittest.TestCase):
         self.assertIn(f"month:{slow_ms}", html)
         self.assertIn(f"range:{slow_ms}", html)
         # the timer follows the active view rather than a single fixed interval
-        self.assertIn("setInterval(tick, VIEW_MS[active]", html)
+        self.assertIn("const every=VIEW_MS[active]||60000", html)
+        self.assertIn("setInterval(tick, every)", html)
         self.assertNotIn("setInterval(tick,60000)", html)
 
 
@@ -355,7 +358,7 @@ class FrontendPollTest(unittest.TestCase):
     def test_no_legacy_fixed_interval(self) -> None:
         html = (Path(__file__).resolve().parent.parent / "lib" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn("setInterval(tick,15000)", html)
-        self.assertIn(f"auto-refresh {server._REFRESH_INTERVAL}s", html)
+        self.assertNotIn("auto-refresh 60s", html)  # never a fixed label
 
 class SessionIdTest(unittest.TestCase):
     """A session row's id pill must show an id you can act on, never a placeholder.

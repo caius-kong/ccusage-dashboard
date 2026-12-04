@@ -556,13 +556,19 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn("no skill installed or loaded in the last 30 days", self.html)
 
     def test_panel_shows_the_pruning_summary(self) -> None:
-        """The block must say what it is (30-day call statistics) and how many are zero."""
-        self.assertIn('id="skillsSummary"', self.html)
-        self.assertIn("Last 30 days skill call statistics", self.html)
-        self.assertIn("never called", self.html)
+        """The header counts the rows it lists and totals the zero-use tail."""
+        self.assertIn('id="skillsRange"', self.html)
+        self.assertIn("`${list.length} skills`", self.html)
+        self.assertIn("last 30 days · ${installed} installed, ${list.length} in the logs", self.html)
+        self.assertNotIn("last 30 days</span>", self.html)  # the window is a tooltip now
         self.assertIn('id="skillsSum"', self.html)
         self.assertIn("with 0 calls", self.html)
         self.assertIn("model-off", self.html)
+
+    def test_each_block_states_its_own_refresh_cadence(self) -> None:
+        """One "auto-refresh 60s" hint would misrepresent the hourly skills scan."""
+        self.assertIn('id="skillsCad"', self.html)
+        self.assertIn('$("skillsCad").textContent="skills "+fmtEvery(SKILLS_MS)', self.html)
 
 
 if __name__ == "__main__":

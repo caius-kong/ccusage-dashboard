@@ -101,8 +101,6 @@
   .bgtrack>div{height:100%;border-radius:5px;transition:width .4s}
   .bg-ok{background:var(--green)} .bg-warn{background:var(--yellow)} .bg-danger{background:var(--red)}
   #trendChart{width:100%;height:220px}
-  /* Skills: the inventory join makes the never-used tail the pruning list. */
-  #skillsSummary{color:var(--muted);font-size:12px;margin:-6px 0 10px}
   .row.idle .name{opacity:.62}
 </style>
 </head>
@@ -158,14 +156,13 @@
 </div>
 
 <div class="panel" id="skillsPanel">
-  <h2>Skills <span class="pill" id="skillsRange">last 30 days</span>
+  <h2>Skills <span class="pill" id="skillsRange"></span>
     <span class="tot" id="skillsSum" style="margin-left:8px"></span>
   </h2>
-  <div id="skillsSummary"></div>
   <div id="skillsList"><div class="empty">loading…</div></div>
 </div>
 
-<div class="hint">auto-refresh 60s · costs in USD · <span id="lastUpd"></span></div>
+<div class="hint">auto-refresh <span id="viewCad"></span> · <span id="skillsCad"></span> · costs in USD · <span id="lastUpd"></span></div>
 
 <div class="modal-mask" id="budgetModal" style="display:none">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="budgetTitle">
@@ -435,13 +432,11 @@ function renderSkills(d){
   // The cost totals stay in the tooltip: they are the pruning signal, but the
   // block's headline should read as call statistics, not as a cost report.
   $("skillsSum").title=`never-called skills: ${fmtTok(d.unusedCost)} of ${fmtTok(d.promptCost)} system-prompt chars`;
-  $("skillsRange").title=`${d.sessionsScanned||0} session files scanned in the window`;
-  $("skillsRange").textContent="last 30 days";
-  // Plain statement of what this block is: call counts over the window, and how
-  // many installed skills were called zero times.
-  $("skillsSummary").textContent=list.length
-    ? `Last 30 days skill call statistics — ${installed} installed, ${unused} never called.`
-    : "";
+  // Same shape as the sessions block: the pill counts what the list shows, and
+  // the window plus its cadence live in the tooltip instead of taking a line.
+  $("skillsRange").textContent=`${list.length} skills`;
+  $("skillsRange").title=`last 30 days · ${installed} installed, ${list.length} in the logs · `
+    +`${fmtEvery(SKILLS_MS)} · ${d.sessionsScanned||0} session files scanned`;
   if(!list.length){$("skillsList").innerHTML='<div class="empty">no skill installed or loaded in the last 30 days</div>';return;}
   const max=Math.max(...list.map(s=>s.calls||0),1);
   $("skillsList").innerHTML=list.map(s=>{
@@ -582,6 +577,16 @@ function drawTrend(days){
 const VIEW_MS={today:60000, week:600000, month:600000, range:600000};
 const AUX_MS=600000;
 const SKILLS_MS=3600000;
+// Every block states its own cadence: the view tick follows the active tab and
+// the skills scan is hourly, so a single fixed label would misrepresent one of
+// them (and the default 60s is wrong for the week/month tabs).
+function fmtEvery(ms){
+  const h=ms/3600000;
+  if(h>=1)return `every ${h===1?"hour":Math.round(h)+"h"}`;
+  const m=Math.round(ms/60000);
+  return m===1?"every minute":`every ${m}m`;
+}
+$("skillsCad").textContent="skills "+fmtEvery(SKILLS_MS);
 let viewTimer=null;
 
 async function fetchMonth(){
@@ -635,7 +640,9 @@ async function loadSkills(){           // hourly: the scan reads the session log
 // The poll rate follows the active view, so switching tabs re-arms the timer.
 function scheduleViewPoll(){
   if(viewTimer)clearInterval(viewTimer);
-  viewTimer=setInterval(tick, VIEW_MS[active]||60000);
+  const every=VIEW_MS[active]||60000;
+  viewTimer=setInterval(tick, every);
+  $("viewCad").textContent=fmtEvery(every);
 }
 
 function refreshView(){
