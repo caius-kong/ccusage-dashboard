@@ -156,13 +156,18 @@
     cursor:pointer;padding:0;text-transform:none}
   .sorth:hover{color:var(--text)}
   .sorth.on{color:var(--accent)}
-  /* A five-column table does not fit a phone. Keep the two answers that matter
-     there — which skill, how it fires, how often — and drop the shape and the
-     date, which need width to be readable anyway. */
+  /* The axis sits in the header cell, so it lines up with the bars by
+     construction: the shape means nothing without knowing which end is today. */
+  table.sk th .ax{display:flex;justify-content:space-between;width:180px;margin-top:3px;
+    font-size:9px;font-weight:400;letter-spacing:0;color:#5b6572}
+  table.sk th .ax .now{color:var(--green);opacity:.85}
+  /* Six columns do not fit a phone. Keep the four that still answer the
+     question — which skill, how it fires, how alive it is now, how often — and
+     drop the shape and the date, which need width to be readable anyway. */
   @media (max-width:660px){
     table.sk .spark{display:none}
     table.sk th:nth-child(2),table.sk td:nth-child(2),
-    table.sk th:nth-child(5),table.sk td:nth-child(5){display:none}
+    table.sk th:nth-child(6),table.sk td:nth-child(6){display:none}
     table.sk .split{display:none}
     table.sk .sname{max-width:44vw}
     table.sk .q{font-size:11px}
@@ -557,13 +562,22 @@ function renderSkillRows(){
     return;
   }
   const peak=Math.max(...rows.map(s=>s.n||0),1);
+  // One shared reference for every row's bars. Normalising each row to its own
+  // peak drew a 1-call skill as tall as a 45-call day: the column is read
+  // vertically, so the scale has to be vertical too. sqrt keeps a single call
+  // visible without flattening the bursts the way log did.
+  const bars=s=>(s.series||{})[skillsFilter]||[];
+  const dayPeak=Math.max(1,...rows.map(s=>Math.max(0,...bars(s))));
   // Calls descending by default; the reader can flip it to find the silent ones.
   const list=rows.slice().sort((a,b)=>{
     const d=(a.n||0)-(b.n||0);
     return (d||a.name.localeCompare(b.name))*(skillsSortDesc?-1:1);
   });
   $("skillsList").innerHTML='<table class="sk"><thead><tr>'
-    +'<th>skill</th><th>last 30 days</th><th>how it fires</th>'
+    +'<th>skill</th>'
+    +'<th>last 30 days<div class="ax"><span>30d ago</span><span class="now">today →</span></div></th>'
+    +'<th>how it fires</th>'
+    +'<th class="r" title="calls in the last 7 days">7d</th>'
     +`<th class="r"><button class="sorth on" id="skillsSort" aria-sort="${skillsSortDesc?"descending":"ascending"}">`
     +`calls ${skillsSortDesc?"▾":"▴"}</button></th><th class="r">last</th></tr></thead><tbody>`
     +list.map(s=>{
@@ -596,16 +610,17 @@ function renderSkillRows(){
           + `which leaves no record, so its automatic count cannot be measured">`
           + `<i class="m" style="width:${(manual/peak)*100}%"></i></span>`
           + `<span class="q">manual ${manual} · auto not measurable</span>`;
-      const series=s.series||[];
-      const top=Math.max(...series,1);
-      const spark=series.map(v=>`<i class="${v?"":"z"}" `
-        +(v?`style="height:${Math.max(14,(v/top)*100)}%"`:"")  // .z draws the 1px rule
-        +` title="${v} call${v===1?"":"s"}"></i>`).join("");
+      const series=bars(s);
+      const spark=series.map((v,i)=>`<i class="${v?"":"z"}" `
+        +(v?`style="height:${Math.max(9,(Math.sqrt(v)/Math.sqrt(dayPeak))*100).toFixed(1)}%"`:"")
+        +` title="day ${i+1} of 30: ${v} call${v===1?"":"s"}"></i>`).join("");
+      const week=series.slice(-7).reduce((a,b)=>a+b,0);
       return `<tr data-calls="${n}" data-name="${escAttr(s.name)}"${zero?' class="zero"':''}>`
         +`<td class="sname tip" data-tip="${escAttr(where)}">${esc(s.name)} `
         +`${s.disabled?'<span class="pill">manual only</span>':""}</td>`
         +`<td><span class="spark">${spark}</span></td>`
         +`<td>${split}</td>`
+        +`<td class="r" style="color:var(--muted)">${week}</td>`
         +`<td class="r${zero?" zero":""}">${n}</td>`
         +`<td class="r" style="color:var(--muted)">${s.n&&s.lastUsed?esc(fmtWhen(s.lastUsed)):"—"}</td></tr>`;
     }).join("")+'</tbody></table>';

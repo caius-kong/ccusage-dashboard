@@ -541,32 +541,36 @@ class SkillInventoryTest(unittest.TestCase):
             (1, {"pi": 1}, len("grilling") + len("press the user on a plan")),
         )
 
-    def test_every_row_carries_its_30_day_series(self) -> None:
+    def test_every_row_carries_its_30_day_series_per_harness(self) -> None:
         """The panel plots the shape of the window, so each row needs per-day counts.
 
-        The series must add up to the row's calls: a chart that disagrees with the
-        number beside it is worse than no chart.
+        They are bucketed per harness because every other number on a row is scoped
+        to the active tab: a bar must never count a harness that row's call count
+        excludes. Each series must add up to that harness's own call count — a chart
+        that disagrees with the number beside it is worse than no chart.
         """
         self._skill("used-skill", "used often")
         self._skill("dead-skill", "never used")
         self._session([load("used-skill")])
         data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
         for row in data["skills"]:
-            self.assertEqual(len(row["series"]), 30, row["name"])
-            self.assertEqual(sum(row["series"]), row["calls"], row["name"])
+            for harness, bars in row["series"].items():
+                self.assertEqual(len(bars), 30, (row["name"], harness))
+                self.assertEqual(sum(bars), row["byHarness"].get(harness, 0), (row["name"], harness))
         dead = next(r for r in data["skills"] if r["name"] == "dead-skill")
-        self.assertEqual(set(dead["series"]), {0})
+        self.assertEqual(dead["series"], {})
 
     def test_the_series_puts_the_call_on_its_own_day(self) -> None:
         """Index 0 is the oldest bucket, so a call must land on the day it happened."""
         self._skill("grilling", "press the user on a plan")
         self._session([load("grilling")])  # FRESH is five days before NOW
         row = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"][0]
-        self.assertEqual(sum(row["series"]), 1)
+        bars = row["series"]["pi"]
+        self.assertEqual(sum(bars), 1)
         day0 = int((NOW - 29 * DAY) // DAY)
         want = int(server._entry_ts(FRESH) // DAY) - day0
-        self.assertEqual(row["series"].index(1), want)
-        self.assertEqual(row["series"][-1], 0)  # nothing happened today
+        self.assertEqual(bars.index(1), want)
+        self.assertEqual(bars[-1], 0)  # nothing happened today
 
     def test_a_call_in_the_windows_first_partial_day_is_kept(self) -> None:
         """The calls window starts mid-day; that day's bar must not drop the call.
@@ -580,8 +584,8 @@ class SkillInventoryTest(unittest.TestCase):
         self._session([load("grilling", ts=edge)])
         row = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"][0]
         self.assertEqual(row["calls"], 1)
-        self.assertEqual(sum(row["series"]), 1)
-        self.assertEqual(row["series"][0], 1)  # folded into the oldest bar
+        self.assertEqual(sum(row["series"]["pi"]), 1)
+        self.assertEqual(row["series"]["pi"][0], 1)  # folded into the oldest bar
 
     def test_a_skill_that_is_not_installed_is_not_reported(self) -> None:
         """The block reports installed skills; a log name with no file is not one."""
@@ -763,7 +767,20 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn('skillsSortDesc=!skillsSortDesc;', self.html)
         self.assertIn('data-calls="${n}"', self.html)
         # the 30-day shape is plotted from the row's own series
-        self.assertIn('const series=s.series||[];', self.html)
+        self.assertIn("const series=bars(s);", self.html)
+        # bars are scoped to the tab, like every other number on the row
+        self.assertIn("const bars=s=>(s.series||{})[skillsFilter]||[];", self.html)
+        # the floor keeps a single call visible without faking a taller bar
+        self.assertIn("Math.max(9,(Math.sqrt(v)/Math.sqrt(dayPeak))*100)", self.html)
+        # ...on one scale shared by the tab, or a 1-call row looks as tall as a burst
+        self.assertIn("const dayPeak=Math.max(1,...rows.map(s=>Math.max(0,...bars(s))));", self.html)
+        # the phone layout hides the shape (col 2) and the date (col 6), not calls
+        self.assertIn("table.sk th:nth-child(6),table.sk td:nth-child(6){display:none}", self.html)
+        self.assertIn("Math.sqrt(v)/Math.sqrt(dayPeak)", self.html)
+        # the reader must be told which end is today, and how alive it is now
+        self.assertIn('class="ax"><span>30d ago</span><span class="now">today →</span>', self.html)
+        self.assertIn('title="calls in the last 7 days">7d</th>', self.html)
+        self.assertIn("const week=series.slice(-7).reduce((a,b)=>a+b,0);", self.html)
 
     def test_panel_states_its_window_and_data_source(self) -> None:
         """A call count without its range is unreadable, so the panel says it in
