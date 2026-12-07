@@ -475,6 +475,8 @@ class SkillInventoryTest(unittest.TestCase):
         row = next(r for r in folded["skills"] if r["name"] == "orca-computer-use")
         self.assertEqual(row["manual"], {"pi": 1})
         self.assertEqual(row["calls"], 1)  # still one call: same turn
+        # the folded call keeps its own date, so the tab it came from can show it
+        self.assertEqual(row["lastUsedByHarness"], {"pi": server._iso(server._entry_ts(FRESH))})
 
     def test_a_call_says_whether_it_was_forced_or_loaded_on_demand(self) -> None:
         """A typed command forces the load; otherwise the model read the file itself."""
@@ -586,6 +588,33 @@ class SkillInventoryTest(unittest.TestCase):
         self.assertEqual(row["calls"], 1)
         self.assertEqual(sum(row["series"]["pi"]), 1)
         self.assertEqual(row["series"]["pi"][0], 1)  # folded into the oldest bar
+
+    def test_last_used_is_reported_per_harness_too(self) -> None:
+        """A tab must date a row by its own harness, not by the latest call anywhere."""
+        self._skill("grilling", "press the user on a plan")
+        # pi called it 5 days before NOW; codex called it yesterday
+        pi_rec = load("grilling", ts=server._iso(NOW - 5 * DAY))
+        # codex nests messages differently: its own shape, or nothing is counted
+        cx_rec = {"type": "response_item", "timestamp": server._iso(NOW - DAY),
+                  "payload": {"type": "message", "role": "user", "content": [
+                      {"type": "input_text",
+                       "text": "<skill>\n<name>grilling</name>\n<path>/s/grilling/SKILL.md</path>\n"
+                               "body\n</skill>"}]}}
+        for harness, rec in (("pi", pi_rec), ("codex", cx_rec)):
+            store = Path(self.tmp) / harness
+            store.mkdir()
+            path = store / "s.jsonl"
+            path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            os.utime(path, (NOW - DAY, NOW - DAY))
+        row = server.scan_skill_usage(
+            30,
+            roots=[("pi", str(Path(self.tmp) / "pi")), ("codex", str(Path(self.tmp) / "codex"))],
+            now=NOW,
+            containers=self.containers,
+        )["skills"][0]
+        self.assertEqual(row["lastUsed"], server._iso(NOW - DAY))  # newest, by anyone
+        self.assertEqual(row["lastUsedByHarness"]["pi"], server._iso(NOW - 5 * DAY))
+        self.assertEqual(row["lastUsedByHarness"]["codex"], server._iso(NOW - DAY))
 
     def test_a_skill_that_is_not_installed_is_not_reported(self) -> None:
         """The block reports installed skills; a log name with no file is not one."""
@@ -774,6 +803,8 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn("Math.max(9,(Math.sqrt(v)/Math.sqrt(dayPeak))*100)", self.html)
         # ...on one scale shared by the tab, or a 1-call row looks as tall as a burst
         self.assertIn("const dayPeak=Math.max(1,...rows.map(s=>Math.max(0,...bars(s))));", self.html)
+        # the date on a tab is that harness's own last call, not the latest anywhere
+        self.assertIn("const last=n?((s.lastUsedByHarness||{})[skillsFilter]||\"\"):\"\";", self.html)
         # the phone layout hides the shape (col 2) and the date (col 6), not calls
         self.assertIn("table.sk th:nth-child(6),table.sk td:nth-child(6){display:none}", self.html)
         self.assertIn("Math.sqrt(v)/Math.sqrt(dayPeak)", self.html)
@@ -846,7 +877,7 @@ class SkillWiringTest(unittest.TestCase):
         self.assertNotIn("skillsDeadOnly", self.html)
         self.assertIn("const keep=rows.filter(s=>(s.harnesses||[]).includes(skillsFilter));", self.html)
         # a harness tab must not print a global "last" date on a row it never loaded
-        self.assertIn('s.n&&s.lastUsed?esc(fmtWhen(s.lastUsed)):"—"', self.html)
+        self.assertNotIn('s.n&&s.lastUsed?esc(fmtWhen(s.lastUsed))', self.html)
         # the silent rows stay in the table and are marked as a block
         self.assertIn('firstZero.classList.add("zfirst")', self.html)
         # ...and nothing may filter them out of skillRows() again

@@ -1168,6 +1168,11 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
                 if ts and ts > row["last"]:
                     row["last"] = ts
                 if ts:
+                    # Per harness too: on a tab, the row's date must be that
+                    # harness's last call, not the latest call by anyone.
+                    row.setdefault("lastBy", {})
+                    row["lastBy"][agent] = max(row["lastBy"].get(agent, 0), ts)
+                if ts:
                     # Clamped, not skipped: the calls window can start mid-day, and a
                     # call in that partial first day still belongs to the oldest bar.
                     day = min(max(int(ts // 86400) - day0, 0), days - 1)
@@ -1245,6 +1250,9 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
         for harness, count in ghost["manual"].items():
             row["manual"][harness] = row["manual"].get(harness, 0) + count
         row["last"] = max(row["last"], ghost["last"])
+        for harness, ts in (ghost.get("lastBy") or {}).items():
+            row.setdefault("lastBy", {})
+            row["lastBy"][harness] = max(row["lastBy"].get(harness, 0), ts)
     # What is left is a name that exists only as text in the logs: an eval
     # snapshot copied under /tmp, a repo outside the scanned roots, or prose
     # quoting the injection format. The panel reports installed skills, so these
@@ -1256,6 +1264,9 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
             "byHarness": stats[name]["by"],
             "manual": stats[name]["manual"],
             "lastUsed": _iso(stats[name]["last"]),
+            "lastUsedByHarness": {
+                harness: _iso(ts) for harness, ts in (stats[name].get("lastBy") or {}).items()
+            },
             "series": stats[name].get("series") or {},
         }
         for name in stats
@@ -1269,6 +1280,7 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
             "byHarness": {},
             "manual": {},
             "lastUsed": "",
+            "lastUsedByHarness": {},
             "series": {},
         }
         row.update(

@@ -615,6 +615,8 @@ function renderSkillRows(){
         +(v?`style="height:${Math.max(9,(Math.sqrt(v)/Math.sqrt(dayPeak))*100).toFixed(1)}%"`:"")
         +` title="day ${i+1} of 30: ${v} call${v===1?"":"s"}"></i>`).join("");
       const week=series.slice(-7).reduce((a,b)=>a+b,0);
+      // This harness's own last call: `lastUsed` is the latest by anyone.
+      const last=n?((s.lastUsedByHarness||{})[skillsFilter]||""):"";
       return `<tr data-calls="${n}" data-name="${escAttr(s.name)}"${zero?' class="zero"':''}>`
         +`<td class="sname tip" data-tip="${escAttr(where)}">${esc(s.name)} `
         +`${s.disabled?'<span class="pill">manual only</span>':""}</td>`
@@ -622,7 +624,7 @@ function renderSkillRows(){
         +`<td>${split}</td>`
         +`<td class="r" style="color:var(--muted)">${week}</td>`
         +`<td class="r${zero?" zero":""}">${n}</td>`
-        +`<td class="r" style="color:var(--muted)">${s.n&&s.lastUsed?esc(fmtWhen(s.lastUsed)):"—"}</td></tr>`;
+        +`<td class="r" style="color:var(--muted)">${last?esc(fmtWhen(last)):"—"}</td></tr>`;
     }).join("")+'</tbody></table>';
   // The silent block reads as a group wherever the sort puts it.
   const tbody=$("skillsList").querySelector("tbody");
