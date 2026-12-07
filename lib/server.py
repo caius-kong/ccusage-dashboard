@@ -1131,6 +1131,9 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
     """
     now = time.time() if now is None else now
     cutoff = now - days * 86400
+    # Day buckets are UTC whole days, oldest first: the panel plots the shape of
+    # the window, so it needs "how many on day N", not a timezone-correct date.
+    day0 = int((now - (days - 1) * 86400) // 86400)
     home = Path.home()
     stats = {}  # name -> counters
     cwds = []  # session working dirs, for the project-level skill trees
@@ -1164,6 +1167,11 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
                     row["manual"][agent] = row["manual"].get(agent, 0) + 1
                 if ts and ts > row["last"]:
                     row["last"] = ts
+                if ts:
+                    # Clamped, not skipped: the calls window can start mid-day, and a
+                    # call in that partial first day still belongs to the oldest bar.
+                    day = min(max(int(ts // 86400) - day0, 0), days - 1)
+                    row.setdefault("series", [0] * days)[day] += 1
 
             recent = {}  # name -> ts of the call already counted in this window
             for line in lines:
@@ -1226,6 +1234,9 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
         ghost = stats.pop(name)
         row = stats.setdefault(target, {"calls": 0, "by": {}, "manual": {}, "last": 0})
         row["calls"] += ghost["calls"]
+        if ghost.get("series"):
+            mine = row.setdefault("series", [0] * days)
+            row["series"] = [a + b for a, b in zip(mine, ghost["series"])]
         for harness, count in ghost["by"].items():
             row["by"][harness] = row["by"].get(harness, 0) + count
         for harness, count in ghost["manual"].items():
@@ -1242,6 +1253,7 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
             "byHarness": stats[name]["by"],
             "manual": stats[name]["manual"],
             "lastUsed": _iso(stats[name]["last"]),
+            "series": stats[name].get("series") or [0] * days,
         }
         for name in stats
         if name in inv
@@ -1254,6 +1266,7 @@ def scan_skill_usage(days: int = 30, roots=None, now=None, containers=None) -> d
             "byHarness": {},
             "manual": {},
             "lastUsed": "",
+            "series": [0] * days,
         }
         row.update(
             {"installed": True, "cost": info["cost"], "disabled": info["disabled"],

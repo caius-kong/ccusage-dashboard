@@ -541,6 +541,48 @@ class SkillInventoryTest(unittest.TestCase):
             (1, {"pi": 1}, len("grilling") + len("press the user on a plan")),
         )
 
+    def test_every_row_carries_its_30_day_series(self) -> None:
+        """The panel plots the shape of the window, so each row needs per-day counts.
+
+        The series must add up to the row's calls: a chart that disagrees with the
+        number beside it is worse than no chart.
+        """
+        self._skill("used-skill", "used often")
+        self._skill("dead-skill", "never used")
+        self._session([load("used-skill")])
+        data = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)
+        for row in data["skills"]:
+            self.assertEqual(len(row["series"]), 30, row["name"])
+            self.assertEqual(sum(row["series"]), row["calls"], row["name"])
+        dead = next(r for r in data["skills"] if r["name"] == "dead-skill")
+        self.assertEqual(set(dead["series"]), {0})
+
+    def test_the_series_puts_the_call_on_its_own_day(self) -> None:
+        """Index 0 is the oldest bucket, so a call must land on the day it happened."""
+        self._skill("grilling", "press the user on a plan")
+        self._session([load("grilling")])  # FRESH is five days before NOW
+        row = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"][0]
+        self.assertEqual(sum(row["series"]), 1)
+        day0 = int((NOW - 29 * DAY) // DAY)
+        want = int(server._entry_ts(FRESH) // DAY) - day0
+        self.assertEqual(row["series"].index(1), want)
+        self.assertEqual(row["series"][-1], 0)  # nothing happened today
+
+    def test_a_call_in_the_windows_first_partial_day_is_kept(self) -> None:
+        """The calls window starts mid-day; that day's bar must not drop the call.
+
+        Dropping it would make the chart sum to less than the count beside it.
+        """
+        self._skill("grilling", "press the user on a plan")
+        # 29.5 days back: inside the 30-day calls window but before the first UTC
+        # day bucket, so a naive `int(ts//86400) - day0` gives -1
+        edge = server._iso(NOW - 29.5 * DAY)
+        self._session([load("grilling", ts=edge)])
+        row = server.scan_skill_usage(30, roots=[("pi", self.tmp)], now=NOW, containers=self.containers)["skills"][0]
+        self.assertEqual(row["calls"], 1)
+        self.assertEqual(sum(row["series"]), 1)
+        self.assertEqual(row["series"][0], 1)  # folded into the oldest bar
+
     def test_a_skill_that_is_not_installed_is_not_reported(self) -> None:
         """The block reports installed skills; a log name with no file is not one."""
         self._session([load("deleted-skill")])
@@ -710,7 +752,18 @@ class SkillWiringTest(unittest.TestCase):
         self.assertIn("`${(meta.installed||0)-(meta.called||0)} with 0 calls`", self.html)
         # a manual-only skill must say so: the model cannot pick it
         self.assertIn(">manual only</span>", self.html)
-        self.assertIn("hidden from the model's ", self.html)
+        self.assertIn("it cannot select this skill", self.html)
+
+    def test_calls_column_sorts_both_ways(self) -> None:
+        """Default is highest-first; the reader can flip it to surface the silent ones."""
+        self.assertIn('let skillsData=null, skillsFilter="pi", skillsSortDesc=true;', self.html)
+        self.assertIn('const d=(a.n||0)-(b.n||0);', self.html)
+        self.assertIn('(d||a.name.localeCompare(b.name))*(skillsSortDesc?-1:1)', self.html)
+        self.assertIn('id="skillsSort"', self.html)
+        self.assertIn('skillsSortDesc=!skillsSortDesc;', self.html)
+        self.assertIn('data-calls="${n}"', self.html)
+        # the 30-day shape is plotted from the row's own series
+        self.assertIn('const series=s.series||[];', self.html)
 
     def test_panel_states_its_window_and_data_source(self) -> None:
         """A call count without its range is unreadable, so the panel says it in
@@ -776,7 +829,12 @@ class SkillWiringTest(unittest.TestCase):
         self.assertNotIn("skillsDeadOnly", self.html)
         self.assertIn("const keep=rows.filter(s=>(s.harnesses||[]).includes(skillsFilter));", self.html)
         # a harness tab must not print a global "last" date on a row it never loaded
-        self.assertIn('s.n && s.lastUsed?`<span title="last call', self.html)
+        self.assertIn('s.n&&s.lastUsed?esc(fmtWhen(s.lastUsed)):"—"', self.html)
+        # the silent rows stay in the table and are marked as a block
+        self.assertIn('firstZero.classList.add("zfirst")', self.html)
+        # ...and nothing may filter them out of skillRows() again
+        self.assertNotIn("filter(s=>s.n", self.html)
+        self.assertNotIn("filter(r=>r.n", self.html)
 
     def test_summary_reports_installed_and_called_per_harness(self) -> None:
         """The block's job: how much each harness has, and how much of it it uses."""

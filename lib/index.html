@@ -129,6 +129,44 @@
   .bg-ok{background:var(--green)} .bg-warn{background:var(--yellow)} .bg-danger{background:var(--red)}
   #trendChart{width:100%;height:220px}
   .row.idle .name{opacity:.62}
+  /* Skills: a dispatch-state table. One row per installed skill, one column per
+     question — did it fire, how did it fire, how often, when last. */
+  table.sk{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+  table.sk th{text-align:left;font-size:10.5px;font-weight:600;color:var(--muted);
+    letter-spacing:.04em;padding:2px 7px 6px;border-bottom:1px solid var(--border);white-space:nowrap}
+  table.sk th.r,table.sk td.r{text-align:right}
+  table.sk td{padding:2px 7px;border-bottom:1px solid rgba(42,52,65,.4);height:27px;font-size:13px}
+  table.sk tbody tr:last-child td{border-bottom:none}
+  table.sk tbody tr:hover td{background:rgba(88,166,255,.045)}
+  table.sk .sname{font-weight:520;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  table.sk .spark{display:flex;align-items:flex-end;gap:1px;height:17px;width:180px}
+  table.sk .spark i{flex:1;background:var(--accent);border-radius:1px}
+  table.sk .spark i.z{background:#232b38;height:1px}
+  table.sk .split{display:inline-flex;height:8px;width:72px;border-radius:2px;overflow:hidden;
+    background:var(--panel-2);vertical-align:-1px;margin-right:7px}
+  table.sk .split i{display:block;height:100%}
+  table.sk .split .a{background:var(--accent)}
+  table.sk .split .m{background:var(--yellow)}
+  table.sk .q{color:var(--muted);font-size:11px}
+  table.sk td.zero{color:var(--muted)}
+  table.sk tr.zero .sname{opacity:.62}
+  table.sk tr.zero td{height:23px}
+  table.sk tr.zfirst td{border-top:1px solid var(--border)}
+  .sorth{background:none;border:none;color:inherit;font:inherit;letter-spacing:inherit;
+    cursor:pointer;padding:0;text-transform:none}
+  .sorth:hover{color:var(--text)}
+  .sorth.on{color:var(--accent)}
+  /* A five-column table does not fit a phone. Keep the two answers that matter
+     there — which skill, how it fires, how often — and drop the shape and the
+     date, which need width to be readable anyway. */
+  @media (max-width:660px){
+    table.sk .spark{display:none}
+    table.sk th:nth-child(2),table.sk td:nth-child(2),
+    table.sk th:nth-child(5),table.sk td:nth-child(5){display:none}
+    table.sk .split{display:none}
+    table.sk .sname{max-width:44vw}
+    table.sk .q{font-size:11px}
+  }
 </style>
 </head>
 <body>
@@ -457,7 +495,7 @@ async function fetchSkills(){
 // The block is per harness: a tab is what that harness has installed, ranked by
 // its own call count, so the 0-call tail of each tab is the deletion list. There
 // is no merged view: the union hides exactly the thing this panel exists to show.
-let skillsData=null, skillsFilter="pi";
+let skillsData=null, skillsFilter="pi", skillsSortDesc=true;
 const SKILL_TABS=[["pi","pi"],["codex","codex"],["claude","claude code"]];
 
 function skillRows(){
@@ -518,59 +556,68 @@ function renderSkillRows(){
     $("skillsList").innerHTML=`<div class="empty">no skill installed for ${esc(skillsFilter)}</div>`;
     return;
   }
-  const max=Math.max(...rows.map(s=>s.n||0),1);
-  $("skillsList").innerHTML=rows.map(s=>{
-    const pct=((s.n||0)/max)*100;
-    const tags=[
-      // disable-model-invocation: the skill is not in the model's skill list, so
-      // the model cannot pick it. Any "auto" count on such a row is the model
-      // reading the file for another reason (editing it), not the skill firing.
-      s.disabled?`<span class="pill" title="disable-model-invocation: true — hidden from the model's `
-        +`skill list, so only a typed command can load it. An automatic count here is the model `
-        +`reading the file for another reason, not the skill being selected">manual only</span>`:"",
-    ].filter(Boolean).join(" ");
-    // Where to find (or delete) it, plus its prompt metadata cost — secondary, so
-    // it lives in the tooltip rather than on the row.
-    const mine=(s.copies||{})[skillsFilter]||{source:s.source, path:s.path};
-    const where=[mine.source, mine.path, s.disabled?`${s.cost} chars (not injected)`:`${s.cost} chars`]
-      .filter(Boolean).join(" · ");
-    // A shared skill is also loaded by another harness; say so without repeating
-    // the number already on the right.
-    const others=Object.entries(s.byHarness||{}).filter(([k,v])=>k!==skillsFilter&&v)
-      .sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${esc(k)} ${v}`).join(" · ");
-    // The split the panel exists to show: how much of this skill's use is the
-    // model deciding for itself. A typed command (pi /skill:name, codex $name,
-    // claude /name) forces the load; everything else the model read on demand.
-    const manual=(s.manual||{})[skillsFilter]||0;
-    const auto=s.n-manual;
-    const rate=s.n?Math.round((auto/s.n)*100):0;
-    // codex reads a skill by running `cat` in its shell, which leaves no record:
-    // its automatic count is not measurable, and printing 0 would be a lie.
-    const measurable=skillsFilter!=="codex";
-    // A manual-only skill cannot be selected by the model, so its non-forced calls
-    // are reads of the file, not the skill firing: name them that way.
-    const label=s.disabled?"read":"auto";
-    const why=s.disabled
-      ? `${auto} of these were the model reading the file — it cannot select this skill; `
-        + `a typed command forced it ${manual}`
-      : `${rate}% automatic — the model loaded it ${auto} time${auto===1?"":"s"}, `
-        + `a typed command forced it ${manual}`;
-    const aux=[
-      measurable
-        ? `<span title="${why}">${label} ${auto} · manual ${manual}</span>`
-        : `<span title="codex loads a skill by reading the file through its shell, which leaves no `
-          + `record, so its automatic count cannot be measured">manual ${manual} · auto not measurable</span>`,
-      others?`<span title="also loaded by another harness">also ${others}</span>`:"",
-      // `lastUsed` is global, so on a harness tab it would claim a date for a
-      // skill this harness never loaded.
-      s.n && s.lastUsed?`<span title="last call ${escAttr(s.lastUsed)}">last ${esc(fmtWhen(s.lastUsed))}</span>`
-        :`<span>never called${s.calls?" by "+esc(skillsFilter):""}</span>`,
-    ].filter(Boolean).join('<span class="sep">·</span>');
-    const right=s.n?`${s.n} call${s.n===1?"":"s"}`:"0 calls";
-    return `<div class="row${s.n?"":" idle"}"><div class="row-top"><span class="name tip" data-tip="${escAttr(where)}">${esc(s.name)} ${tags}</span><span class="cost">${right}</span></div>
-      <div class="toks">${aux}</div>
-      <div class="bar"><div style="width:${Math.max(pct,1.2)}%"></div></div></div>`;
-  }).join("");
+  const peak=Math.max(...rows.map(s=>s.n||0),1);
+  // Calls descending by default; the reader can flip it to find the silent ones.
+  const list=rows.slice().sort((a,b)=>{
+    const d=(a.n||0)-(b.n||0);
+    return (d||a.name.localeCompare(b.name))*(skillsSortDesc?-1:1);
+  });
+  $("skillsList").innerHTML='<table class="sk"><thead><tr>'
+    +'<th>skill</th><th>last 30 days</th><th>how it fires</th>'
+    +`<th class="r"><button class="sorth on" id="skillsSort" aria-sort="${skillsSortDesc?"descending":"ascending"}">`
+    +`calls ${skillsSortDesc?"▾":"▴"}</button></th><th class="r">last</th></tr></thead><tbody>`
+    +list.map(s=>{
+      const n=s.n||0, zero=!n;
+      const manual=(s.manual||{})[skillsFilter]||0;
+      const auto=n-manual;
+      const rate=n?Math.round((auto/n)*100):0;
+      // Where to find it and what it costs the prompt: secondary, so a tooltip.
+      const mine=(s.copies||{})[skillsFilter]||{source:s.source, path:s.path};
+      const others=Object.entries(s.byHarness||{}).filter(([k,v])=>k!==skillsFilter&&v)
+        .sort((a,b)=>b[1]-a[1]).map(([k,v])=>`${esc(k)} ${v}`).join(" · ");
+      const where=[mine.source, mine.path, s.disabled?`${s.cost} chars (not injected)`:`${s.cost} chars`,
+        others?`also loaded by ${others}`:""].filter(Boolean).join(" · ");
+      // codex reads a skill through its shell, which leaves no record: its
+      // automatic count cannot be measured, and 0 would be a claim we cannot make.
+      const measurable=skillsFilter!=="codex";
+      // A manual-only skill cannot be selected by the model, so its non-forced
+      // calls are reads of the file, not the skill firing.
+      const label=s.disabled?"read":"auto";
+      const why=s.disabled
+        ? `${auto} of these were the model reading the file — it cannot select this skill; `
+          + `a typed command forced it ${manual}`
+        : `${rate}% automatic — the model loaded it ${auto} time${auto===1?"":"s"}, `
+          + `a typed command forced it ${manual}`;
+      const split=measurable
+        ? `<span class="split" title="${why}"><i class="a" style="width:${(auto/peak)*100}%"></i>`
+          + `<i class="m" style="width:${(manual/peak)*100}%"></i></span>`
+          + `<span class="q">${label} ${auto} · manual ${manual}</span>`
+        : `<span class="split" title="codex loads a skill by reading the file through its shell, `
+          + `which leaves no record, so its automatic count cannot be measured">`
+          + `<i class="m" style="width:${(manual/peak)*100}%"></i></span>`
+          + `<span class="q">manual ${manual} · auto not measurable</span>`;
+      const series=s.series||[];
+      const top=Math.max(...series,1);
+      const spark=series.map(v=>`<i class="${v?"":"z"}" `
+        +(v?`style="height:${Math.max(14,(v/top)*100)}%"`:"")  // .z draws the 1px rule
+        +` title="${v} call${v===1?"":"s"}"></i>`).join("");
+      return `<tr data-calls="${n}" data-name="${escAttr(s.name)}"${zero?' class="zero"':''}>`
+        +`<td class="sname tip" data-tip="${escAttr(where)}">${esc(s.name)} `
+        +`${s.disabled?'<span class="pill">manual only</span>':""}</td>`
+        +`<td><span class="spark">${spark}</span></td>`
+        +`<td>${split}</td>`
+        +`<td class="r${zero?" zero":""}">${n}</td>`
+        +`<td class="r" style="color:var(--muted)">${s.n&&s.lastUsed?esc(fmtWhen(s.lastUsed)):"—"}</td></tr>`;
+    }).join("")+'</tbody></table>';
+  // The silent block reads as a group wherever the sort puts it.
+  const tbody=$("skillsList").querySelector("tbody");
+  [...tbody.rows].forEach(r=>r.classList.remove("zfirst"));
+  const firstZero=[...tbody.rows].find(r=>r.dataset.calls==="0");
+  if(firstZero) firstZero.classList.add("zfirst");
+  $("skillsSort").addEventListener("click",()=>{
+    skillsSortDesc=!skillsSortDesc;
+    renderSkillRows();
+  });
 }
 
 function renderSkills(d){
